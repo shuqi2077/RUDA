@@ -8601,7 +8601,7 @@ dependencies = [
 
 [[package]]
 name = "ruda-optim"
-version = "0.21.85"
+version = "0.21.86"
 dependencies = [
  "derive-new",
  "hashbrown 0.16.1",
