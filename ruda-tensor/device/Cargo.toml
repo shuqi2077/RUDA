@@ -43,7 +43,7 @@ tracing = ["dep:tracing", "ruda-kernel/frontend-tracing", "ruda-kernel/device-te
 
 [dependencies.ruda-tensor]
 path = ".."
-version = "0.21.94"
+version = "0.21.95"
 features = ["kernel", "graph"]
 default-features = false
 

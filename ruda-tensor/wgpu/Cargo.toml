@@ -41,7 +41,7 @@ path = "src/lib.rs"
 
 [dependencies.ruda-tensor]
 path = ".."
-version = "0.21.94"
+version = "0.21.95"
 default-features = false
 features = [ "wgpu",]
 
