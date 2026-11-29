@@ -8431,7 +8431,7 @@ dependencies = [
 
 [[package]]
 name = "ruda-kernel-macros"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "darling 0.23.0",
  "derive-new",
