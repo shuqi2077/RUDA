@@ -39,4 +39,4 @@ ruda-driver-cpu = { version = "0.3.1", path = "../../ruda-driver/cpu", optional 
 ruda-tensor-wgpu = { version = "0.21.94", path = "../wgpu", default-features = false, optional = true }
 ruda-tensor-rocm = { version = "0.21.94", path = "../rocm", default-features = false, optional = true }
 ruda-tensor-tch = { version = "0.21.99", path = "../tch", default-features = false, optional = true }
-ruda-tensor-remote = { version = "0.21.68", path = "../remote", default-features = false, features = ["client"], optional = true }
+ruda-tensor-remote = { version = "0.21.69", path = "../remote", default-features = false, features = ["client"], optional = true }
