@@ -8052,7 +8052,7 @@ dependencies = [
 
 [[package]]
 name = "ruda-communication"
-version = "0.21.91"
+version = "0.21.92"
 dependencies = [
  "axum",
  "bytes",
