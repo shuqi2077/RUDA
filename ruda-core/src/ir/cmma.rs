@@ -106,8 +106,10 @@ impl Matrix {
     }
 }
 
-/// SM100 tensor-memory operations. Allocation and loads are warp collective;
-/// MMA and completion notification are issued by one elected thread.
+/// Architecture-specific asynchronous tensor-core operations of the direct PTX backend.
+/// SM100 tensor-memory operations: allocation and loads are warp collective; MMA and
+/// completion notification are issued by one elected thread. SM90 warpgroup operations
+/// (`Wgmma*`, `SetMaxRegisters`) are executed by all 128 threads of a warpgroup.
 #[cfg_attr(feature = "ir-serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, TypeHash, PartialEq, Eq, Hash)]
 pub enum Tcgen05Op {
@@ -126,6 +128,29 @@ pub enum Tcgen05Op {
     Commit,
     Load { columns: u32 },
     Fence { before: bool },
+    /// SM90 128B-swizzled K-major shared-memory matrix descriptor (8-row groups 1024 bytes apart).
+    WgmmaDescriptor,
+    /// SM90 warpgroup MMA `D(64 x n, f32) += A(64 x 16) * B(16 x n)` with both operands read from
+    /// shared memory through descriptors. `kind`: 0 f16, 1 bf16. Arguments are
+    /// `[accumulator, a_descriptor, b_descriptor, accumulate]`; the accumulator is an `n / 2`
+    /// element F32 register array that is also the instruction output (updated in place).
+    Wgmma { n: u32, kind: u32 },
+    /// Orders prior register accesses before the following warpgroup MMAs.
+    WgmmaFence,
+    /// Closes the current group of asynchronous warpgroup MMAs.
+    WgmmaCommit,
+    /// Waits until at most `pending` warpgroup MMA groups remain in flight.
+    WgmmaWait { pending: u32 },
+    /// Warpgroup-wide per-thread register budget reconfiguration (`setmaxnreg`).
+    SetMaxRegisters { count: u32, increase: bool },
+}
+
+impl Tcgen05Op {
+    /// Whether the operation belongs to the SM90 warpgroup (wgmma / setmaxnreg) family.
+    pub fn is_warpgroup(&self) -> bool {
+        matches!(self, Tcgen05Op::WgmmaDescriptor | Tcgen05Op::Wgmma { .. } | Tcgen05Op::WgmmaFence
+            | Tcgen05Op::WgmmaCommit | Tcgen05Op::WgmmaWait { .. } | Tcgen05Op::SetMaxRegisters { .. })
+    }
 }
 
 /// Cooperative Matrix-Multiply and Accumulate Instruction.

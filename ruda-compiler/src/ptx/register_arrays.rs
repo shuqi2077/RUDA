@@ -61,9 +61,11 @@ impl Arrays {
                     }
                 }
                 Operation::CoopMma(CoopMma::Blackwell { kind, args }) => {
-                    for arg in args { self.record(*arg, false); }
+                    // A wgmma accumulator (argument 0) is read and written in place.
+                    let in_place = matches!(kind, ruda_core::ir::Tcgen05Op::Wgmma { .. });
+                    for (index, arg) in args.iter().enumerate() { self.record(*arg, in_place && index == 0); }
                     if let Some(out) = instruction.out {
-                        self.record(out, matches!(kind, ruda_core::ir::Tcgen05Op::Load { .. }));
+                        self.record(out, in_place || matches!(kind, ruda_core::ir::Tcgen05Op::Load { .. }));
                     }
                 }
                 Operation::CoopMma(CoopMma::LoadMatrix { buffer, offset, .. }) => {

@@ -48,7 +48,7 @@ fn reduce_scalar<O:Float>(partials:&Array<f32>,out:&mut Array<O>,bias:&Array<O>,
 pub(super) fn prepare_configured<R:Runtime>(lhs:RudaTensor<R>,rhs:RudaTensor<R>,out:RudaTensor<R>,
     epilogue:Option<(RudaTensor<R>,f32,f32)>,extent_m:usize,extent_n:usize,warp_rows:usize,warp_cols:usize,
     stages:usize,requested_partitions:usize)->Vec<PreparedKernel<R>> {
-    let plan=super::gemm_policy::GemmPlan {blackwell:false,bm:extent_m,bn:extent_n,warp_rows,warp_cols,stages,partitions:requested_partitions};
+    let plan=super::gemm_policy::GemmPlan {blackwell:false,hopper:false,bm:extent_m,bn:extent_n,warp_rows,warp_cols,stages,partitions:requested_partitions};
     prepare_plan(lhs,rhs,out,epilogue,plan)
 }
 
@@ -68,6 +68,8 @@ pub(super) fn prepare_plan<R:Runtime>(lhs:RudaTensor<R>,rhs:RudaTensor<R>,out:Ru
     plan.partitions=partitions;
     let product=if plan.blackwell {
         super::blackwell::prepare(lhs,rhs,partials.clone(),None,plan)
+    } else if plan.hopper {
+        super::hopper::prepare(lhs,rhs,partials.clone(),None,plan)
     } else {
         super::mma_pipeline::prepare_split_partials(lhs,rhs,partials.clone(),plan.bm,plan.bn,plan.warp_rows,plan.warp_cols,plan.stages,partitions,partition_k)
     };

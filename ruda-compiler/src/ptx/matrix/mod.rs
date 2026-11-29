@@ -10,6 +10,7 @@ mod indexing;
 mod volta;
 mod scaled;
 mod blackwell;
+mod hopper;
 
 fn descriptor(variable: Variable) -> Result<Matrix> {
     let VariableKind::Matrix { mat, .. } = variable.kind else {

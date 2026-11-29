@@ -55,6 +55,8 @@ pub struct Types {
 pub struct MatmulFeatures {
     /// SM100 architecture-specific tensor-memory MMA through the direct PTX backend.
     pub tcgen05: bool,
+    /// SM90 architecture-specific warpgroup MMA (`wgmma`) through the direct PTX backend.
+    pub wgmma: bool,
     /// The cmma feature enables cooperative matrix-multiply and accumulate operations.
     pub cmma: BTreeSet<MmaConfig>,
     /// Workgroup-level cooperative MMA with flexible matrix dimensions.

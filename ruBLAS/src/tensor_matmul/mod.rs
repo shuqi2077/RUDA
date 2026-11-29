@@ -25,6 +25,7 @@ mod gemv;
 mod mma_pipeline;
 mod mma_split_k;
 mod blackwell;
+mod hopper;
 mod gemm_policy;
 mod tune;
 
@@ -48,6 +49,12 @@ pub use mma_pipeline::mma_pipeline as export_mma_pipeline;
 pub use gemv::warp_gemv_vector as export_gemv_vector;
 #[cfg(feature = "ptx-export")]
 pub use blackwell::blackwell_gemm as export_blackwell_gemm;
+#[cfg(feature = "ptx-export")]
+pub use blackwell::blackwell_gemm_ws as export_blackwell_gemm_ws;
+#[cfg(feature = "ptx-export")]
+pub use hopper::hopper_gemm as export_hopper_gemm;
+#[cfg(feature = "ptx-export")]
+pub use gemm_policy::async_stages as export_async_stages;
 #[cfg(feature = "ptx-export")]
 pub use gemm_policy::export_policy as export_gemm_policy;
 #[cfg(feature = "tensor-matmul-autotune")]
