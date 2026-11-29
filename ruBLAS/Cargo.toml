@@ -77,6 +77,6 @@ required-features = ["kernel-ir", "cpu-reference"]
 
 [dependencies.ruda-core]
 path = "../ruda-core"
-version = "0.1.14"
+version = "0.1.15"
 default-features = false
 optional = true

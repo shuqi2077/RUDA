@@ -49,7 +49,7 @@ default-features = false
 
 [dependencies.ruda-core]
 path = "../../ruda-core"
-version = "0.1.14"
+version = "0.1.15"
 features = ["ir", "tensor-host-data"]
 default-features = false
 
