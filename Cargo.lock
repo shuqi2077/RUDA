@@ -8349,7 +8349,7 @@ dependencies = [
 
 [[package]]
 name = "ruda-fusion"
-version = "0.21.93"
+version = "0.21.94"
 dependencies = [
  "derive-new",
  "half",
