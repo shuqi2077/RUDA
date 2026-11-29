@@ -60,7 +60,7 @@ default-features = false
 
 [dependencies.ruda]
 path = "../../ruda"
-version = "0.1.61"
+version = "0.1.62"
 features = ["runtime"]
 default-features = false
 

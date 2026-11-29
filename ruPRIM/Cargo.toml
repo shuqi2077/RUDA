@@ -29,7 +29,7 @@ full = ["extended", "device-primitives"]
 
 [dependencies]
 bytemuck = { version = "1.16.1", optional = true }
-ruda = { version = "0.1.61", path = "../ruda", default-features = false }
+ruda = { version = "0.1.62", path = "../ruda", default-features = false }
 half = { version = "=2.7.1", features = ["alloc", "num-traits", "serde"] }
 
 [dev-dependencies]
