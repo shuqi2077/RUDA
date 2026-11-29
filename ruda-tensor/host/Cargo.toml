@@ -101,7 +101,7 @@ default-features = false
 [dependencies.rudnn-host]
 package = "ruDNN-host"
 path = "../../ruDNN/host"
-version = "0.3.0"
+version = "0.3.1"
 default-features = false
 
 [dependencies.ruprim-host]
