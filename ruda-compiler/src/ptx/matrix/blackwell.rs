@@ -28,6 +28,9 @@ mod target_tests {
 
 impl Emitter {
     pub(super) fn tcgen05(&mut self, out: Variable, kind: Tcgen05Op, args: Vec<Variable>) -> Result<()> {
+        if kind.is_warpgroup() {
+            return self.warpgroup(out, kind, args);
+        }
         if !supports_tcgen05(&self.target) {
             return Err(unsupported("tcgen05 requires SM100a/PTX >= 8.6 or SM103a/PTX >= 8.8"));
         }
@@ -37,6 +40,10 @@ impl Emitter {
             Tcgen05Op::Deallocate { .. } | Tcgen05Op::Commit | Tcgen05Op::Load { .. } => 1,
             Tcgen05Op::Mma { .. } | Tcgen05Op::MmaFp8 { .. } | Tcgen05Op::MmaKind { .. } => 4,
             Tcgen05Op::Relinquish | Tcgen05Op::Fence { .. } => 0,
+            Tcgen05Op::WgmmaDescriptor | Tcgen05Op::Wgmma { .. } | Tcgen05Op::WgmmaFence
+            | Tcgen05Op::WgmmaCommit | Tcgen05Op::WgmmaWait { .. } | Tcgen05Op::SetMaxRegisters { .. } => {
+                return Err(invalid("warpgroup operation routed to the tcgen05 lowering"));
+            }
         };
         if args.len() != arity { return Err(invalid("tcgen05 operand count mismatch")); }
         match kind {
@@ -155,6 +162,10 @@ impl Emitter {
             }
             Tcgen05Op::Fence { before } => {
                 self.line(if before { "tcgen05.fence::before_thread_sync;" } else { "tcgen05.fence::after_thread_sync;" });
+            }
+            Tcgen05Op::WgmmaDescriptor | Tcgen05Op::Wgmma { .. } | Tcgen05Op::WgmmaFence
+            | Tcgen05Op::WgmmaCommit | Tcgen05Op::WgmmaWait { .. } | Tcgen05Op::SetMaxRegisters { .. } => {
+                return Err(invalid("warpgroup operation routed to the tcgen05 lowering"));
             }
         }
         let dst = self.destination(out)?;

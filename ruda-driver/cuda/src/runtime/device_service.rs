@@ -159,6 +159,8 @@ impl DeviceService for CudaServer {
         if let crate::compiler_backend::CompilerBackend::DirectPtx { version } = compiler_backend {
             device_props.features.matmul.tcgen05 = arch_version == 100 && version >= (8, 6)
                 && CUDA_VERSION >= 12080;
+            device_props.features.matmul.wgmma = arch_version == 90 && version >= (8, 0)
+                && CUDA_VERSION >= 12000;
         }
         for elem in [
             ElemType::Int(IntKind::I32), ElemType::Int(IntKind::I64),

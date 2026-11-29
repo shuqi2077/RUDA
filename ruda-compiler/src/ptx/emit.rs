@@ -45,6 +45,9 @@ pub(super) struct Emitter {
     pub shared_declaration: String,
     pub target: PtxTarget,
     pub architecture_specific: bool,
+    /// `setmaxnreg` needs a register count that ptxas can derive at kernel entry,
+    /// so such kernels also declare `.minnctapersm 1` next to `.reqntid`.
+    pub register_reconfiguration: bool,
     pub plane_width: u32,
     // Straight-line participation from the required block size. Mixed full/tail
     // warps or any earlier control flow require the actual runtime mask.
@@ -163,6 +166,7 @@ impl Emitter {
             shared_declaration: String::new(),
             target,
             architecture_specific: false,
+            register_reconfiguration: false,
             plane_width: (dim.x * dim.y * dim.z).min(32),
             lane_exit_epoch: 0,
             base_alignment: HashMap::new(),
@@ -207,7 +211,7 @@ impl Emitter {
         emitter.scope(kernel.body.clone())?;
         let shared_memory_bytes = emitter.allocate_shared(kernel.body, dim)?;
         let source = format!(
-            ".version {}.{}\n.target sm_{}{}\n.address_size 64\n{}{}\n.visible .entry {}(\n    {}\n)\n.reqntid {}, {}, {}\n{cluster_directive}{{\n{}{}{}    ret;\n}}\n",
+            ".version {}.{}\n.target sm_{}{}\n.address_size 64\n{}{}\n.visible .entry {}(\n    {}\n)\n.reqntid {}, {}, {}\n{}{cluster_directive}{{\n{}{}{}    ret;\n}}\n",
             target.version.0,
             target.version.1,
             target.sm,
@@ -219,6 +223,7 @@ impl Emitter {
             dim.x,
             dim.y,
             dim.z,
+            if emitter.register_reconfiguration { ".minnctapersm 1\n" } else { "" },
             emitter.declarations,
             emitter.prologue,
             emitter.body,

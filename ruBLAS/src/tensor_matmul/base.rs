@@ -245,10 +245,15 @@ pub fn matmul_with_precision<R: Runtime>(
         let output = out.unwrap_or_else(|| init_matmul_output(&lhs, &rhs, out_dtype));
         let rank = lhs.meta.num_dims();
         let rhs_rank=rhs.meta.num_dims();
+        let features = &lhs.client.features().matmul;
+        // TMA-fed SM100/SM90 kernels zero-fill K tails and only need 16-byte rows.
+        let asynchronous = |rows: usize| features.tcgen05
+            || features.wgmma && rows >= super::gemm_policy::HOPPER_MIN_M;
         let native_gemm = rank >= 2 && rhs_rank >= 2
             && lhs.meta.shape()[rank-2] > 1 && lhs.meta.strides()[rank-1] == 1 && rhs.meta.strides()[rhs_rank-2] == 1
-            && lhs.meta.shape()[rank-1] % 64 == 0
-            && (lhs.client.features().matmul.tcgen05 || rank==2 && rhs_rank==2 && lhs.meta.shape()[0] <= 32);
+            && (lhs.meta.shape()[rank-1] % 64 == 0 || asynchronous(lhs.meta.shape()[rank-2])
+                && lhs.meta.shape()[rank-2] >= super::gemm_policy::BLACKWELL_MIN_M && lhs.meta.shape()[rank-1] % 8 == 0)
+            && (asynchronous(lhs.meta.shape()[rank-2]) || rank==2 && rhs_rank==2 && lhs.meta.shape()[0] <= 32);
         let result = if rank >= 2 && (1..=4).contains(&lhs.meta.shape()[rank - 2])
             && !native_gemm
             && [&lhs, &rhs, &output].iter().all(|tensor| {

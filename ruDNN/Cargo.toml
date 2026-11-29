@@ -88,6 +88,10 @@ required-features = ["ptx-export"]
 name = "sol-export"
 path = "examples/sol_export/main.rs"
 required-features = ["ptx-export"]
+[[example]]
+name = "gemm-ptx-export"
+path = "examples/gemm_ptx_export/main.rs"
+required-features = ["ptx-export"]
 
 [[test]]
 name = "flash-training-layout"

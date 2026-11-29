@@ -24,7 +24,7 @@ jobs:
   rust:
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ matrix.key == 'native-cuda' && 40 || 20 }}
+    timeout-minutes: ${{ (matrix.key == 'native-cuda' || matrix.key == 'gemm-ptx') && 40 || 20 }}
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -119,6 +119,29 @@ jobs:
                 count=$((count + 1))
               done
               test "$count" -eq 8
+          - name: Asynchronous GEMM PTX assembly
+            key: gemm-ptx
+            command: |
+              cargo run --locked -p ruDNN --example gemm-ptx-export --features ptx-export -- "$RUNNER_TEMP/gemm-ptx"
+              python3 -m pip install --quiet --target "$RUNNER_TEMP/ptx-tools" nvidia-cuda-nvcc-cu12==12.9.86
+              ptxas="$RUNNER_TEMP/ptx-tools/nvidia/cuda_nvcc/bin/ptxas"
+              count=0
+              for source in "$RUNNER_TEMP"/gemm-ptx/*.ptx; do
+                name=$(basename "$source" .ptx)
+                target=sm_100a
+                [[ "$name" == sm90_* ]] && target=sm_90a
+                "$ptxas" -v --gpu-name "$target" "$source" -o "${source%.ptx}.cubin" > "${source%.ptx}.log" 2>&1 \
+                  || { cat "${source%.ptx}.log"; exit 1; }
+                echo "$name: $(grep -oE 'Used [0-9]+ registers' "${source%.ptx}.log" | head -n 1)"
+                if grep -qE '[1-9][0-9]* bytes spill (stores|loads)' "${source%.ptx}.log"; then
+                  echo "::warning::$name spills registers: $(grep -oE '[0-9]+ bytes spill (stores|loads)' "${source%.ptx}.log" | tr '\n' ' ')"
+                fi
+                if grep -qi 'warning' "${source%.ptx}.log"; then
+                  echo "::warning::$name: $(grep -i 'warning' "${source%.ptx}.log" | head -n 3 | tr '\n' ' ')"
+                fi
+                count=$((count + 1))
+              done
+              test "$count" -eq 24
           - name: Optimizer CPU tests
             key: optim
             command: |
