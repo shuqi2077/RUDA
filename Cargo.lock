@@ -8910,7 +8910,7 @@ dependencies = [
 
 [[package]]
 name = "ruda-tensor-router"
-version = "0.21.86"
+version = "0.21.87"
 dependencies = [
  "hashbrown 0.16.1",
  "log",
