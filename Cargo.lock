@@ -7829,7 +7829,7 @@ dependencies = [
 
 [[package]]
 name = "ruCCL"
-version = "0.21.101"
+version = "0.21.102"
 dependencies = [
  "bytes",
  "crc32fast",
