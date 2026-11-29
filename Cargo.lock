@@ -8033,7 +8033,7 @@ version = "0.1.0"
 
 [[package]]
 name = "ruda-autodiff"
-version = "0.21.79"
+version = "0.21.80"
 dependencies = [
  "derive-new",
  "hashbrown 0.16.1",
