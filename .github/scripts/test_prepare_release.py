@@ -162,6 +162,32 @@ class PreparationTests(unittest.TestCase):
         self.invoke(self.real_update)
         self.assertEqual(self.version("consumer"), "0.1.1")
 
+    def test_versions_ahead_of_crates_io_skip_release_plz(self):
+        packages = {name: {"version": version} for name, version in
+                    [("ahead", "0.3.1"), ("released", "0.3.0"), ("new", "0.1.0"), ("prerelease", "1.0.0")]}
+        registry = {"ahead": {"0.2.9": {}, "0.3.0": {}}, "released": {"0.3.0": {}}, "new": {},
+                    "prerelease": {"1.0.0-rc.1": {}}}
+        with patch.object(prepare_release.publish, "workspace", return_value=(packages, {name: set() for name in packages})), \
+                patch.object(prepare_release.subprocess, "run") as run, \
+                patch.object(prepare_release, "commit_versions"), contextlib.redirect_stdout(io.StringIO()):
+            UPDATE_VERSIONS(lookup=registry.__getitem__)
+        updated = [call.args[0][3] for call in run.call_args_list]
+        self.assertEqual(sorted(updated), ["new", "released"])
+
+    def test_local_registry_manifest_never_skips(self):
+        packages = {"ahead": {"version": "0.3.1"}}
+        with patch.object(prepare_release.publish, "workspace", return_value=(packages, {"ahead": set()})), \
+                patch.object(prepare_release.subprocess, "run") as run, \
+                patch.object(prepare_release, "commit_versions"), contextlib.redirect_stdout(io.StringIO()):
+            UPDATE_VERSIONS("--registry-manifest-path", "baseline/Cargo.toml", lookup=lambda name: {"0.3.0": {}})
+        self.assertEqual(run.call_count, 1)
+
+    def test_version_ordering(self):
+        key = prepare_release.version_key
+        self.assertGreater(key("0.3.10"), key("0.3.9"))
+        self.assertGreater(key("1.0.0"), key("1.0.0-rc.1"))
+        self.assertGreater(key("0.4.0"), key("0.3.99+build"))
+
     def test_concurrent_push_is_not_overwritten(self):
         other = self.base / "other"
         self.command("git", "clone", str(self.remote), str(other))

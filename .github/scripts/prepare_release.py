@@ -12,10 +12,29 @@ def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT, text=True, encoding="utf-8").strip()
 
 
-def update_versions(*extra_args):
-    _, graph = publish.workspace()
+def version_key(version):
+    core, _, prerelease = version.split("+", 1)[0].partition("-")
+    return tuple(int(part) for part in core.split(".")), prerelease == "", prerelease
+
+
+def awaiting_publication(name, version, lookup=None):
+    """A local version above every crates.io version was already bumped and is only waiting
+    for publication; `release-plz update` would just touch the (disabled) changelog, and its
+    history walk can fail on historical commits whose workspace no longer resolves."""
+    published = (lookup or publish.registry)(name)
+    return bool(published) and all(version_key(version) > version_key(other) for other in published)
+
+
+def update_versions(*extra_args, lookup=None):
+    packages, graph = publish.workspace()
     order = publish.ordered(graph)
+    crates_io = "--registry-manifest-path" not in extra_args
     for index, name in enumerate(order, 1):
+        version = packages[name]["version"]
+        if crates_io and awaiting_publication(name, version, lookup):
+            print(f"Prepare versions {index}/{len(order)}: {name} {version} is ahead of crates.io; awaiting publication",
+                  flush=True)
+            continue
         print(f"Prepare versions {index}/{len(order)}: {name}", flush=True)
         subprocess.run(["release-plz", "update", "--package", name, *extra_args],
                        cwd=ROOT, check=True)
