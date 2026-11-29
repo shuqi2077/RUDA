@@ -92,7 +92,7 @@ invalid_html_tags = "deny"
 [dependencies.rufft]
 package = "ruda-fft"
 path = "../../ruFFT"
-version = "0.3.0"
+version = "0.3.1"
 default-features = false
 features = ["std", "tensor"]
 
