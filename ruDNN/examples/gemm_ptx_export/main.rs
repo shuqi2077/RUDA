@@ -95,12 +95,12 @@ fn main() {
                 let m = e.scalar("I"); let n = e.scalar("I"); let k = e.scalar("I"); let pk = e.scalar("I"); let workers = e.scalar("I");
                 let alpha = e.scalar("f"); let beta = e.scalar("f"); let br = e.scalar("I"); let bc = e.scalar("I");
                 let stages = rublas::tensor_matmul::export_async_stages(bn);
-                macro_rules! expand { ($kernel:ident, $input:ty, $output:ty) => {
+                macro_rules! expand { ($kernel:ident, $input:ty, $output:ty) => {{
                     rublas::tensor_matmul::$kernel::expand::<$input, $output>(&mut e.kernel.body,
                         a.into(), b.into(), out.into(), bias.into(), m.into(), n.into(), k.into(), pk.into(), workers.into(),
                         alpha.into(), beta.into(), br.into(), bc.into(), input.storage_type(), output.storage_type(),
                         bn, stages, bf16, partitions, epilogue, epilogue, batch_shape.clone(), batch_a.clone(), batch_b.clone());
-                }; }
+                }}; }
                 macro_rules! by_types { ($kernel:ident) => {
                     match (bf16, partitions > 1) {
                         (true, false) => expand!($kernel, half::bf16, half::bf16),
