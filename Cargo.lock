@@ -8629,7 +8629,7 @@ dependencies = [
 
 [[package]]
 name = "ruda-runtime"
-version = "0.1.34"
+version = "0.1.35"
 dependencies = [
  "async-channel",
  "buildid",
