@@ -8929,7 +8929,7 @@ dependencies = [
 
 [[package]]
 name = "ruda-tensor-tch"
-version = "0.21.98"
+version = "0.21.99"
 dependencies = [
  "cc",
  "libc",
