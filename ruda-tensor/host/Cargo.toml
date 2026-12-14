@@ -107,7 +107,7 @@ default-features = false
 [dependencies.ruprim-host]
 package = "ruPRIM-host"
 path = "../../ruPRIM/host"
-version = "0.3.1"
+version = "0.3.2"
 default-features = false
 
 [dependencies.rurand-host]
