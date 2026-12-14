@@ -94,7 +94,7 @@ optional = true
 optional = true
 default-features = false
 path = "../ruda-tensor/device"
-version = "0.21.95"
+version = "0.21.96"
 features = [ "cuda",]
 
 [dependencies.ruda-fusion]
