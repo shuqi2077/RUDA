@@ -842,6 +842,108 @@ impl<R: Runtime> ComputeClient<R> {
         });
     }
 
+    /// Gather equal-sized buffers across `device_ids` directly on device without host staging.
+    #[cfg_attr(
+        feature = "runtime-tracing",
+        tracing::instrument(level = "trace", skip(self, src, dst, dtype, device_ids))
+    )]
+    pub fn all_gather(
+        &mut self,
+        src: Handle,
+        dst: Handle,
+        dtype: ElemType,
+        device_ids: Vec<DeviceId>,
+    ) {
+        if DeviceHandle::<R::Server>::is_blocking() {
+            panic!("Can't use `all_gather` with a blocking device handle");
+        }
+        self.expect_device_transport(Collective::AllGather);
+
+        let stream_id = self.stream_id();
+        let src = src.binding();
+        let dst = dst.binding();
+        self.expect_local(&src);
+        self.expect_local(&dst);
+
+        self.ensure_init_collective(device_ids.clone());
+
+        self.device.submit(move |server| {
+            if let Err(error) = server.all_gather(src, dst, dtype, stream_id, device_ids) {
+                log::error!("all_gather failed; the destination carries the failure: {error}");
+            }
+        });
+    }
+
+    /// Reduce `src` across `device_ids` and write this device's equal shard into `dst` without
+    /// host staging.
+    #[cfg_attr(
+        feature = "runtime-tracing",
+        tracing::instrument(level = "trace", skip(self, src, dst, dtype, device_ids, op))
+    )]
+    pub fn reduce_scatter(
+        &mut self,
+        src: Handle,
+        dst: Handle,
+        dtype: ElemType,
+        device_ids: Vec<DeviceId>,
+        op: ReduceOperation,
+    ) {
+        if DeviceHandle::<R::Server>::is_blocking() {
+            panic!("Can't use `reduce_scatter` with a blocking device handle");
+        }
+        self.expect_device_transport(Collective::ReduceScatter);
+
+        let scratch = self.empty(src.size_in_used() as usize).binding();
+        let stream_id = self.stream_id();
+        let src = src.binding();
+        let dst = dst.binding();
+        self.expect_local(&src);
+        self.expect_local(&dst);
+
+        self.ensure_init_collective(device_ids.clone());
+
+        self.device.submit(move |server| {
+            if let Err(error) =
+                server.reduce_scatter(src, dst, scratch, dtype, stream_id, op, device_ids)
+            {
+                log::error!("reduce_scatter failed; the destination carries the failure: {error}");
+            }
+        });
+    }
+
+    /// Broadcast `src` from `root` into `dst` across `device_ids` directly on device.
+    #[cfg_attr(
+        feature = "runtime-tracing",
+        tracing::instrument(level = "trace", skip(self, src, dst, dtype, root, device_ids))
+    )]
+    pub fn broadcast(
+        &mut self,
+        src: Handle,
+        dst: Handle,
+        dtype: ElemType,
+        root: DeviceId,
+        device_ids: Vec<DeviceId>,
+    ) {
+        if DeviceHandle::<R::Server>::is_blocking() {
+            panic!("Can't use `broadcast` with a blocking device handle");
+        }
+        self.expect_device_transport(Collective::Broadcast);
+
+        let stream_id = self.stream_id();
+        let src = src.binding();
+        let dst = dst.binding();
+        self.expect_local(&src);
+        self.expect_local(&dst);
+
+        self.ensure_init_collective(device_ids.clone());
+
+        self.device.submit(move |server| {
+            if let Err(error) = server.broadcast(src, dst, dtype, stream_id, root, device_ids) {
+                log::error!("broadcast failed; the destination carries the failure: {error}");
+            }
+        });
+    }
+
     /// Transfer data from one client to another
     ///
     /// Make sure the source description can be read in a contiguous manner.

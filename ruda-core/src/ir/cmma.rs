@@ -127,14 +127,34 @@ pub enum Tcgen05Op {
     DescriptorStrided { lbo: u32, sbo: u32 },
     Commit,
     Load { columns: u32 },
+    /// Warp-collective store of `columns` FP32 registers into TMEM (`tcgen05.st`).
+    Store { columns: u32 },
     Fence { before: bool },
+    /// Two-CTA (`cta_group::2`) cooperative TMEM allocation/deallocation/MMA/commit.
+    Allocate2Cta { columns: u32 },
+    Deallocate2Cta { columns: u32 },
+    Relinquish2Cta,
+    Mma2Cta { n: u32, kind: u32, a_mn: bool, b_mn: bool },
+    Commit2Cta { multicast_mask: u16 },
     /// SM90 128B-swizzled K-major shared-memory matrix descriptor (8-row groups 1024 bytes apart).
     WgmmaDescriptor,
+    /// SM90 shared-memory matrix descriptor with explicit byte offsets and swizzle mode
+    /// (`0`: none, `1`: 128B, `2`: 64B, `3`: 32B).
+    WgmmaDescriptorStrided { lbo: u32, sbo: u32, swizzle: u8 },
     /// SM90 warpgroup MMA `D(64 x n, f32) += A(64 x 16) * B(16 x n)` with both operands read from
     /// shared memory through descriptors. `kind`: 0 f16, 1 bf16. Arguments are
     /// `[accumulator, a_descriptor, b_descriptor, accumulate]`; the accumulator is an `n / 2`
     /// element F32 register array that is also the instruction output (updated in place).
     Wgmma { n: u32, kind: u32 },
+    /// Generic SM90 shared-A warpgroup MMA (`0`: f16 k16, `1`: bf16 k16, `2`: tf32 k8,
+    /// `3`: e4m3 k32, `4`: e5m2 k32). `a_mn`/`b_mn` transpose F16/BF16 shared descriptors.
+    WgmmaKind { n: u32, kind: u32, a_mn: bool, b_mn: bool },
+    /// Mixed-format SM90 FP8 warpgroup MMA (`m64n{n}k32.f32.{e4m3,e5m2}.{e4m3,e5m2}`).
+    WgmmaFp8 { n: u32, e5m2_a: bool, e5m2_b: bool },
+    /// SM90 warpgroup MMA with `A` in 4 packed 32-bit registers per thread and `B` in shared
+    /// memory (for example FlashAttention-3 `P @ V` where `P` remains in registers).
+    /// `kind`: `0` f16, `1` bf16, `3` e4m3, `4` e5m2.
+    WgmmaRegA { n: u32, kind: u32, b_mn: bool },
     /// Orders prior register accesses before the following warpgroup MMAs.
     WgmmaFence,
     /// Closes the current group of asynchronous warpgroup MMAs.
@@ -148,8 +168,19 @@ pub enum Tcgen05Op {
 impl Tcgen05Op {
     /// Whether the operation belongs to the SM90 warpgroup (wgmma / setmaxnreg) family.
     pub fn is_warpgroup(&self) -> bool {
-        matches!(self, Tcgen05Op::WgmmaDescriptor | Tcgen05Op::Wgmma { .. } | Tcgen05Op::WgmmaFence
-            | Tcgen05Op::WgmmaCommit | Tcgen05Op::WgmmaWait { .. } | Tcgen05Op::SetMaxRegisters { .. })
+        matches!(
+            self,
+            Tcgen05Op::WgmmaDescriptor
+                | Tcgen05Op::WgmmaDescriptorStrided { .. }
+                | Tcgen05Op::Wgmma { .. }
+                | Tcgen05Op::WgmmaKind { .. }
+                | Tcgen05Op::WgmmaFp8 { .. }
+                | Tcgen05Op::WgmmaRegA { .. }
+                | Tcgen05Op::WgmmaFence
+                | Tcgen05Op::WgmmaCommit
+                | Tcgen05Op::WgmmaWait { .. }
+                | Tcgen05Op::SetMaxRegisters { .. }
+        )
     }
 }
 

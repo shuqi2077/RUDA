@@ -12,6 +12,8 @@ mod backend;
 pub mod dispatch;
 /// Scalar element contracts for device tensor operations.
 pub mod element;
+/// Zero-host-staging native device collective primitives.
+pub mod native_collective;
 mod runtime;
 
 pub use backend::DeviceBackend;

@@ -277,6 +277,54 @@ pub fn read_input_window<C: RudaPrimitive>(
     slice.downcast()
 }
 
+/// Returns a read-only slice window into an output tensor in the requested precision.
+#[ruda]
+pub fn read_output_window<C: RudaPrimitive>(
+    outputs: &GlobalArgs,
+    #[comptime] pos: usize,
+    start: usize,
+    end: usize,
+) -> Slice<C> {
+    set_polyfill_typed::<C, DynElem, DynSize>();
+    let tensor = outputs.tensors.index(pos);
+    let slice = tensor.tensor.slice(start, end);
+    slice.downcast()
+}
+
+/// Returns a read-write slice window into an output tensor in the requested precision.
+#[ruda]
+pub fn write_output_window<C: RudaPrimitive>(
+    outputs: &mut GlobalArgs,
+    #[comptime] pos: usize,
+    start: usize,
+    end: usize,
+) -> Slice<C, ReadWrite> {
+    set_polyfill_typed::<C, DynElem, DynSize>();
+    let tensor = outputs.tensors.index_mut(pos);
+    let slice = tensor.tensor.slice_mut(start, end);
+    slice.downcast()
+}
+
+/// Conditionally reads a fused argument when `in_bounds` holds, returning `fallback` otherwise.
+#[ruda]
+#[allow(clippy::too_many_arguments)]
+pub fn read_masked_arg<C: Scalar, N: Size>(
+    inputs: &GlobalArgs,
+    outputs: &GlobalArgs,
+    locals: &LocalArgs,
+    in_bounds: bool,
+    ref_pos: usize,
+    fallback: Vector<C, N>,
+    #[comptime] arg: FuseArg,
+    #[comptime] config: &FuseBlockConfig,
+) -> Vector<C, N> {
+    if in_bounds {
+        read::<C, N>(inputs, outputs, locals, ref_pos, arg, config)
+    } else {
+        fallback
+    }
+}
+
 /// Returns the input as a slice.
 #[ruda]
 pub fn input_as_slice<C: RudaPrimitive>(inputs: &GlobalArgs, #[comptime] pos: usize) -> Slice<C> {

@@ -2,8 +2,9 @@ use crate::device::engine::codegen::{DynElem, DynSize, io::set_polyfill_typed};
 
 use super::{
     io::{
-        Transform, global_buffer_len, global_vector_size, input_as_slice, read_input,
-        read_input_window, ref_buffer_len, ref_len,
+        Transform, global_buffer_len, global_vector_size, input_as_slice, read, read_input,
+        read_input_window, read_masked_arg, read_output_window, ref_buffer_len, ref_len,
+        write_output_window,
     },
     ir::{FuseArg, FuseBlockConfig, GlobalArgs, LayoutInfo, LocalArgs},
     kernel::fuse_on_write,
@@ -202,48 +203,83 @@ impl<E: RudaPrimitive> ViewOperationsExpand<E, Coords1d> for FusedOutputExpand {
     #[allow(clippy::too_many_arguments)]
     fn __expand_read_method(
         &self,
-        _scope: &mut Scope,
-        _pos: NativeExpand<usize>,
+        scope: &mut Scope,
+        pos: NativeExpand<usize>,
     ) -> <E as RudaType>::ExpandType {
-        todo!()
+        ViewOperationsExpand::<E, Coords1d>::__expand_read_unchecked_method(self, scope, pos)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn __expand_read_checked_method(
         &self,
-        _scope: &mut Scope,
-        _pos: NativeExpand<usize>,
+        scope: &mut Scope,
+        pos: NativeExpand<usize>,
     ) -> <E as RudaType>::ExpandType {
-        todo!()
+        let zero = E::__expand_cast_from(scope, 0.into());
+        ViewOperationsExpand::<E, Coords1d>::__expand_read_masked_method(self, scope, pos, zero)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn __expand_read_masked_method(
         &self,
-        _scope: &mut Scope,
-        _pos: NativeExpand<usize>,
-        _value: <E as RudaType>::ExpandType,
+        scope: &mut Scope,
+        pos: NativeExpand<usize>,
+        value: <E as RudaType>::ExpandType,
     ) -> <E as RudaType>::ExpandType {
-        todo!()
+        let in_bounds = ViewOperationsExpand::<E, Coords1d>::__expand_is_in_bounds_method(
+            self,
+            scope,
+            pos.clone(),
+        );
+        set_polyfill_typed::expand::<E, DynElem, DynSize>(scope);
+        let fallback = Vector::<E::Scalar, E::Size>::__expand_cast_from(scope, value);
+        let read_val = read_masked_arg::expand::<E::Scalar, E::Size>(
+            scope,
+            self.inputs.clone(),
+            self.outputs.clone(),
+            self.locals.clone(),
+            in_bounds,
+            pos,
+            fallback,
+            self.arg.clone(),
+            self.config.clone(),
+        );
+        E::__expand_cast_from(scope, read_val)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn __expand_read_unchecked_method(
         &self,
-        _scope: &mut Scope,
-        _pos: NativeExpand<usize>,
+        scope: &mut Scope,
+        pos: NativeExpand<usize>,
     ) -> <E as RudaType>::ExpandType {
-        todo!()
+        set_polyfill_typed::expand::<E, DynElem, DynSize>(scope);
+        let value = read::expand::<E::Scalar, E::Size>(
+            scope,
+            self.inputs.clone(),
+            self.outputs.clone(),
+            self.locals.clone(),
+            pos,
+            self.arg.clone(),
+            self.config.clone(),
+        );
+        E::__expand_cast_from(scope, value)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn __expand_to_linear_slice_method(
         &self,
-        _scope: &mut Scope,
-        _pos: NativeExpand<usize>,
-        _size: NativeExpand<usize>,
+        scope: &mut Scope,
+        pos: NativeExpand<usize>,
+        end: NativeExpand<usize>,
     ) -> SliceExpand<E, ReadOnly> {
-        todo!()
+        let FuseArg::Output(out_pos, _, _) = self.arg else {
+            panic!("FusedOutput::to_linear_slice requires a concrete global output tensor");
+        };
+        set_polyfill_typed::expand::<E, DynElem, DynSize>(scope);
+        let end = add::expand(scope, end, 1.into());
+        let start = clamp_max::expand(scope, pos, end.clone());
+        read_output_window::expand(scope, self.outputs.clone(), out_pos, start, end)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -335,11 +371,17 @@ impl<E: RudaPrimitive> ViewOperationsMutExpand<E, Coords1d> for FusedOutputExpan
     #[allow(clippy::too_many_arguments)]
     fn __expand_to_linear_slice_mut_method(
         &self,
-        _scope: &mut Scope,
-        _pos: NativeExpand<usize>,
-        _size: NativeExpand<usize>,
+        scope: &mut Scope,
+        pos: NativeExpand<usize>,
+        end: NativeExpand<usize>,
     ) -> SliceExpand<E, ReadWrite> {
-        todo!("Not yet supported")
+        let FuseArg::Output(out_pos, _, _) = self.arg else {
+            panic!("FusedOutput::to_linear_slice_mut requires a concrete global output tensor");
+        };
+        set_polyfill_typed::expand::<E, DynElem, DynSize>(scope);
+        let end = add::expand(scope, end, 1.into());
+        let start = clamp_max::expand(scope, pos, end.clone());
+        write_output_window::expand(scope, self.outputs.clone(), out_pos, start, end)
     }
 
     #[allow(clippy::too_many_arguments)]

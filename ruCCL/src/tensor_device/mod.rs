@@ -20,6 +20,10 @@ pub use bounded_exchange::RowExchangeProgress;
 mod bounded_tensor;
 pub use bounded_tensor::BoundedTensorCommunicator;
 mod exchange;
+#[cfg(feature = "cuda")]
+mod native_runtime;
+#[cfg(feature = "cuda")]
+pub use native_runtime::NativeDeviceCommunicator;
 
 pub use element::TensorElement;
 pub use error::TensorDeviceError;

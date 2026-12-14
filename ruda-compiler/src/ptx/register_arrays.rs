@@ -61,9 +61,24 @@ impl Arrays {
                     }
                 }
                 Operation::CoopMma(CoopMma::Blackwell { kind, args }) => {
-                    // A wgmma accumulator (argument 0) is read and written in place.
-                    let in_place = matches!(kind, ruda_core::ir::Tcgen05Op::Wgmma { .. });
-                    for (index, arg) in args.iter().enumerate() { self.record(*arg, in_place && index == 0); }
+                    // A wgmma accumulator (argument 0) is read and written in place; register-A
+                    // wgmma and tcgen05 TMEM stores also read argument 1 directly from registers.
+                    let in_place = matches!(
+                        kind,
+                        ruda_core::ir::Tcgen05Op::Wgmma { .. }
+                            | ruda_core::ir::Tcgen05Op::WgmmaKind { .. }
+                            | ruda_core::ir::Tcgen05Op::WgmmaFp8 { .. }
+                            | ruda_core::ir::Tcgen05Op::WgmmaRegA { .. }
+                    );
+                    let reg_arg1 = matches!(
+                        kind,
+                        ruda_core::ir::Tcgen05Op::WgmmaRegA { .. }
+                            | ruda_core::ir::Tcgen05Op::Store { .. }
+                    );
+                    for (index, arg) in args.iter().enumerate() {
+                        let allowed = (in_place && index == 0) || (reg_arg1 && index == 1);
+                        self.record(*arg, allowed);
+                    }
                     if let Some(out) = instruction.out {
                         self.record(out, in_place || matches!(kind, ruda_core::ir::Tcgen05Op::Load { .. }));
                     }

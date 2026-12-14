@@ -36,35 +36,49 @@ impl Emitter {
         }
         self.architecture_specific = true;
         let arity = match kind {
-            Tcgen05Op::Allocate { .. } | Tcgen05Op::Descriptor | Tcgen05Op::DescriptorStrided { .. } => 2,
-            Tcgen05Op::Deallocate { .. } | Tcgen05Op::Commit | Tcgen05Op::Load { .. } => 1,
-            Tcgen05Op::Mma { .. } | Tcgen05Op::MmaFp8 { .. } | Tcgen05Op::MmaKind { .. } => 4,
-            Tcgen05Op::Relinquish | Tcgen05Op::Fence { .. } => 0,
-            Tcgen05Op::WgmmaDescriptor | Tcgen05Op::Wgmma { .. } | Tcgen05Op::WgmmaFence
-            | Tcgen05Op::WgmmaCommit | Tcgen05Op::WgmmaWait { .. } | Tcgen05Op::SetMaxRegisters { .. } => {
+            Tcgen05Op::Allocate { .. }
+            | Tcgen05Op::Allocate2Cta { .. }
+            | Tcgen05Op::Descriptor
+            | Tcgen05Op::DescriptorStrided { .. }
+            | Tcgen05Op::Store { .. } => 2,
+            Tcgen05Op::Deallocate { .. }
+            | Tcgen05Op::Deallocate2Cta { .. }
+            | Tcgen05Op::Commit
+            | Tcgen05Op::Commit2Cta { .. }
+            | Tcgen05Op::Load { .. } => 1,
+            Tcgen05Op::Mma { .. }
+            | Tcgen05Op::MmaFp8 { .. }
+            | Tcgen05Op::MmaKind { .. }
+            | Tcgen05Op::Mma2Cta { .. } => 4,
+            Tcgen05Op::Relinquish | Tcgen05Op::Relinquish2Cta | Tcgen05Op::Fence { .. } => 0,
+            _ if kind.is_warpgroup() => {
                 return Err(invalid("warpgroup operation routed to the tcgen05 lowering"));
             }
+            _ => return Err(invalid("unknown tcgen05 operation")),
         };
         if args.len() != arity { return Err(invalid("tcgen05 operand count mismatch")); }
         match kind {
-            Tcgen05Op::Allocate { columns } => {
+            Tcgen05Op::Allocate { columns } | Tcgen05Op::Allocate2Cta { columns } => {
                 if !(32..=512).contains(&columns) || !columns.is_power_of_two() {
                     return Err(invalid("TMEM allocation requires 32..512 power-of-two columns"));
                 }
                 let (address, space) = self.matrix_address(args[0], args[1], Some(1), true)?;
                 if space != "shared" { return Err(invalid("TMEM allocation destination must be shared")); }
+                let group = if matches!(kind, Tcgen05Op::Allocate2Cta { .. }) { 2 } else { 1 };
                 let shared = self.reg(Scalar::U32);
                 self.line(format!("cvt.u32.u64 {shared}, {address};"));
-                self.line(format!("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [{shared}], {columns};"));
+                self.line(format!("tcgen05.alloc.cta_group::{group}.sync.aligned.shared::cta.b32 [{shared}], {columns};"));
             }
-            Tcgen05Op::Deallocate { columns } => {
+            Tcgen05Op::Deallocate { columns } | Tcgen05Op::Deallocate2Cta { columns } => {
                 if !(32..=512).contains(&columns) || !columns.is_power_of_two() {
                     return Err(invalid("invalid TMEM deallocation size"));
                 }
+                let group = if matches!(kind, Tcgen05Op::Deallocate2Cta { .. }) { 2 } else { 1 };
                 let address = self.value(args[0])?;
-                self.line(format!("tcgen05.dealloc.cta_group::1.sync.aligned.b32 {address}, {columns};"));
+                self.line(format!("tcgen05.dealloc.cta_group::{group}.sync.aligned.b32 {address}, {columns};"));
             }
             Tcgen05Op::Relinquish => self.line("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;"),
+            Tcgen05Op::Relinquish2Cta => self.line("tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;"),
             Tcgen05Op::DescriptorStrided { lbo, sbo } => {
                 if !matches!(Scalar::memory_element(args[0].ty)?.bytes(), 1 | 2 | 4) {
                     return Err(invalid("SM100 descriptor requires 8/16/32-bit shared storage"));
@@ -100,6 +114,32 @@ impl Emitter {
                 self.line(format!("mov.u32 {idesc}, {descriptor};"));
                 self.line(format!("mov.u32 {mask}, 0;"));
                 self.line(format!("tcgen05.mma.cta_group::1.kind::{family} [{destination}], {a}, {b}, {idesc}, {{{mask}, {mask}, {mask}, {mask}}}, {accumulate};"));
+            }
+            Tcgen05Op::Mma2Cta { n, kind, a_mn, b_mn } => {
+                if !(16..=256).contains(&n) || n % 16 != 0 || kind > 4 {
+                    return Err(invalid("invalid SM100 2-CTA MMA shape/kind"));
+                }
+                if kind >= 3 && self.target.version < (8, 7) {
+                    return Err(unsupported("SM100 FP8 MMA requires PTX >= 8.7"));
+                }
+                let address = self.value(args[0])?;
+                let a = self.value(args[1])?;
+                let b = self.value(args[2])?;
+                let accumulate = self.value(args[3])?;
+                let destination = self.reg_b32();
+                self.line(format!("mov.b32 {destination}, {address};"));
+                let (format, family) = match kind {
+                    0 => (0u32, "f16"), 1 => (1, "f16"), 2 => (2, "tf32"), 3 => (0, "f8f6f4"), _ => (1, "f8f6f4"),
+                };
+                // M=256 across the CTA pair (256 / 16 = 16 in bits 24..28).
+                let descriptor = (1u32 << 4) | (format << 7) | (format << 10)
+                    | ((a_mn as u32) << 15) | ((b_mn as u32) << 16)
+                    | ((n / 8) << 17) | (16u32 << 24);
+                let idesc = self.reg(Scalar::U32);
+                let mask = self.reg(Scalar::U32);
+                self.line(format!("mov.u32 {idesc}, {descriptor};"));
+                self.line(format!("mov.u32 {mask}, 0;"));
+                self.line(format!("tcgen05.mma.cta_group::2.kind::{family} [{destination}], {a}, {b}, {idesc}, {{{mask}, {mask}, {mask}, {mask}}}, {accumulate};"));
             }
             Tcgen05Op::Descriptor => {
                 if !matches!(Scalar::memory_element(args[0].ty)?.bytes(), 1 | 2 | 4) {
@@ -152,19 +192,39 @@ impl Emitter {
                 let barrier = self.transaction_barrier(args[0])?;
                 self.line(format!("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [{barrier}];"));
             }
+            Tcgen05Op::Commit2Cta { multicast_mask } => {
+                let barrier = self.transaction_barrier(args[0])?;
+                if multicast_mask == 0 {
+                    self.line(format!("tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.b64 [{barrier}];"));
+                } else {
+                    let mask = self.reg_b16();
+                    self.line(format!("mov.b16 {mask}, {multicast_mask};"));
+                    self.line(format!("tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [{barrier}], {mask};"));
+                }
+            }
             Tcgen05Op::Load { columns } => {
-                if columns != 32 { return Err(unsupported("SM100 TMEM loads currently use x32")); }
+                if !(1..=128).contains(&columns) || !columns.is_power_of_two() {
+                    return Err(invalid("SM100 TMEM loads require 1..=128 power-of-two columns"));
+                }
                 let address = self.value(args[0])?;
                 let registers = (0..columns).map(|_| self.reg(Scalar::F32)).collect::<Vec<_>>();
-                self.line(format!("tcgen05.ld.sync.aligned.32x32b.x32.b32 {{{}}}, [{address}];", registers.join(", ")));
+                self.line(format!("tcgen05.ld.sync.aligned.32x32b.x{columns}.b32 {{{}}}, [{address}];", registers.join(", ")));
                 self.line("tcgen05.wait::ld.sync.aligned;");
                 return self.matrix_write_registers(out, &registers);
+            }
+            Tcgen05Op::Store { columns } => {
+                if !(1..=128).contains(&columns) || !columns.is_power_of_two() {
+                    return Err(invalid("SM100 TMEM stores require 1..=128 power-of-two columns"));
+                }
+                let address = self.value(args[0])?;
+                let registers = self.matrix_read_registers(args[1], columns as usize)?;
+                self.line(format!("tcgen05.st.sync.aligned.32x32b.x{columns}.b32 [{address}], {{{}}};", registers.join(", ")));
+                self.line("tcgen05.wait::st.sync.aligned;");
             }
             Tcgen05Op::Fence { before } => {
                 self.line(if before { "tcgen05.fence::before_thread_sync;" } else { "tcgen05.fence::after_thread_sync;" });
             }
-            Tcgen05Op::WgmmaDescriptor | Tcgen05Op::Wgmma { .. } | Tcgen05Op::WgmmaFence
-            | Tcgen05Op::WgmmaCommit | Tcgen05Op::WgmmaWait { .. } | Tcgen05Op::SetMaxRegisters { .. } => {
+            _ => {
                 return Err(invalid("warpgroup operation routed to the tcgen05 lowering"));
             }
         }

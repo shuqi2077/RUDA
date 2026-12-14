@@ -8,7 +8,7 @@ use crate::{
     CudaCompiler,
     execution::{
         command::Command,
-        communication::{get_nccl_comm_id, get_nccl_dtype_count, to_nccl_op},
+        communication::{get_nccl_comm_id, to_nccl_op, try_nccl_dtype_count},
         context::CudaContext,
         stream::CudaStreamBackend,
         sync::Fence,
@@ -384,8 +384,11 @@ impl ServerCommunication for CudaServer {
             let rank = device_ids
                 .iter()
                 .position(|id| id.index_id == self.device_id.index_id)
-                .expect("Device's peer id should be in the list of device ids.");
-            let nccl_comm_id = get_nccl_comm_id(device_ids.clone());
+                .ok_or_else(|| ServerError::Generic {
+                    reason: "Device peer ID is not in the collective device list".into(),
+                    backtrace: BackTrace::capture(),
+                })?;
+            let nccl_comm_id = get_nccl_comm_id(device_ids.clone())?;
 
             // SAFETY: `comm` is a valid `MaybeUninit`. `nccl_comm_id` is a unique communicator ID
             // shared across all participating ranks. `rank` is this device's position in the
@@ -468,7 +471,7 @@ impl ServerCommunication for CudaServer {
             .ok_or_else(|| graph::error("Collective communicator is not initialized"))?;
 
         // Perform the `cudarc::nccl::result::all_reduce` operation.
-        let (nccl_dtype, count) = get_nccl_dtype_count(dtype, resource_src.size);
+        let (nccl_dtype, count) = try_nccl_dtype_count(dtype, resource_src.size, false)?;
         // SAFETY: `resource_src.ptr` and `resource_dst.ptr` are valid device pointers.
         // `comm` is a valid NCCL communicator initialized via `comm_init_rank`.
         // `communication` is the ordinary or capture-owned collective stream.
@@ -490,6 +493,371 @@ impl ServerCommunication for CudaServer {
         }
 
         Ok(())
+        })();
+        self.collective_result(stream_id, &writes, result)
+    }
+
+    fn all_gather(
+        &mut self,
+        src: Binding,
+        dst: Binding,
+        dtype: ElemType,
+        stream_id: StreamId,
+        device_ids: Vec<DeviceId>,
+    ) -> Result<(), ServerError> {
+        let writes = [dst.clone()];
+        let result = (|| {
+            if let Some(error) = src.failure().or_else(|| dst.failure()) {
+                return Err(error);
+            }
+            let mut sorted = device_ids;
+            sorted.sort();
+            let world = sorted.len();
+            let my_rank = sorted
+                .iter()
+                .position(|id| id.index_id == self.device_id.index_id)
+                .ok_or_else(|| ServerError::Generic {
+                    reason: "Device peer ID is not in all_gather device_ids".into(),
+                    backtrace: BackTrace::capture(),
+                })?;
+
+            let mut cmd = self.command(
+                stream_id,
+                [&src, &dst].into_iter(),
+                StreamErrorMode {
+                    ignore: false,
+                    flush: false,
+                },
+            )?;
+            cmd.streams.current().capture.record_write(&dst);
+            let resource_src = cmd.resource(src)?;
+            let resource_dst = cmd.resource(dst)?;
+            let stream = cmd.streams.current().sys;
+            core::mem::drop(cmd);
+
+            let chunk_bytes = resource_src.size;
+            let expected_dst = chunk_bytes
+                .checked_mul(world as u64)
+                .ok_or_else(|| graph::error("all_gather destination size overflow"))?;
+            if resource_dst.size < expected_dst {
+                return Err(ServerError::Generic {
+                    reason: format!(
+                        "all_gather destination buffer ({} B) smaller than world * shard ({} B)",
+                        resource_dst.size, expected_dst
+                    ),
+                    backtrace: BackTrace::capture(),
+                });
+            }
+
+            let communication = self.collective_stream(stream_id, stream)?;
+            if chunk_bytes > 0 {
+                let own_dst = resource_dst.ptr + (my_rank as u64) * chunk_bytes;
+                if own_dst != resource_src.ptr {
+                    let status = unsafe {
+                        cudarc::driver::sys::cuMemcpyDtoDAsync_v2(
+                            own_dst,
+                            resource_src.ptr,
+                            chunk_bytes as usize,
+                            communication,
+                        )
+                    };
+                    if status != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+                        return Err(ServerError::Generic {
+                            reason: format!("cuMemcpyDtoDAsync_v2 failed in all_gather: {status:?}"),
+                            backtrace: BackTrace::capture(),
+                        });
+                    }
+                }
+            }
+
+            if world > 1 && chunk_bytes > 0 {
+                let comm = *self
+                    .communicators
+                    .get(&CommunicationId::from(sorted))
+                    .ok_or_else(|| graph::error("Collective communicator is not initialized"))?;
+                let (nccl_dtype, count) = try_nccl_dtype_count(dtype, chunk_bytes, true)?;
+                let next = ((my_rank + 1) % world) as i32;
+                let prev = ((my_rank + world - 1) % world) as i32;
+
+                for step in 0..(world - 1) {
+                    let send_slot = (my_rank + world - step) % world;
+                    let recv_slot = (my_rank + world - step - 1) % world;
+                    let send_ptr = (resource_dst.ptr + (send_slot as u64) * chunk_bytes) as *const c_void;
+                    let recv_ptr = (resource_dst.ptr + (recv_slot as u64) * chunk_bytes) as *mut c_void;
+
+                    unsafe {
+                        if my_rank == 0 {
+                            cudarc::nccl::result::send(send_ptr, count, nccl_dtype, next, comm, communication as _)
+                                .map_err(|e| ServerError::Generic {
+                                    reason: format!("NCCL all_gather ring send failed: {e:?}"),
+                                    backtrace: BackTrace::capture(),
+                                })?;
+                            cudarc::nccl::result::recv(recv_ptr, count, nccl_dtype, prev, comm, communication as _)
+                                .map_err(|e| ServerError::Generic {
+                                    reason: format!("NCCL all_gather ring recv failed: {e:?}"),
+                                    backtrace: BackTrace::capture(),
+                                })?;
+                        } else {
+                            cudarc::nccl::result::recv(recv_ptr, count, nccl_dtype, prev, comm, communication as _)
+                                .map_err(|e| ServerError::Generic {
+                                    reason: format!("NCCL all_gather ring recv failed: {e:?}"),
+                                    backtrace: BackTrace::capture(),
+                                })?;
+                            cudarc::nccl::result::send(send_ptr, count, nccl_dtype, next, comm, communication as _)
+                                .map_err(|e| ServerError::Generic {
+                                    reason: format!("NCCL all_gather ring send failed: {e:?}"),
+                                    backtrace: BackTrace::capture(),
+                                })?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        self.collective_result(stream_id, &writes, result)
+    }
+
+    fn reduce_scatter(
+        &mut self,
+        src: Binding,
+        dst: Binding,
+        scratch: Binding,
+        dtype: ElemType,
+        stream_id: StreamId,
+        op: ReduceOperation,
+        device_ids: Vec<DeviceId>,
+    ) -> Result<(), ServerError> {
+        let writes = [dst.clone(), scratch.clone()];
+        let result = (|| {
+            if let Some(error) = src
+                .failure()
+                .or_else(|| dst.failure())
+                .or_else(|| scratch.failure())
+            {
+                return Err(error);
+            }
+            let mut sorted = device_ids;
+            sorted.sort();
+            let world = sorted.len();
+            let my_rank = sorted
+                .iter()
+                .position(|id| id.index_id == self.device_id.index_id)
+                .ok_or_else(|| ServerError::Generic {
+                    reason: "Device peer ID is not in reduce_scatter device_ids".into(),
+                    backtrace: BackTrace::capture(),
+                })?;
+
+            let mut cmd = self.command(
+                stream_id,
+                [&src, &dst, &scratch].into_iter(),
+                StreamErrorMode {
+                    ignore: false,
+                    flush: false,
+                },
+            )?;
+            cmd.streams.current().capture.record_write(&dst);
+            cmd.streams.current().capture.record_write(&scratch);
+            let resource_src = cmd.resource(src)?;
+            let resource_dst = cmd.resource(dst)?;
+            let resource_scratch = cmd.resource(scratch)?;
+            let stream = cmd.streams.current().sys;
+            core::mem::drop(cmd);
+
+            if world == 0 || resource_src.size % (world as u64) != 0 {
+                return Err(ServerError::Generic {
+                    reason: format!(
+                        "reduce_scatter source size ({} B) is not divisible by world size ({world})",
+                        resource_src.size
+                    ),
+                    backtrace: BackTrace::capture(),
+                });
+            }
+            let shard_bytes = resource_src.size / (world as u64);
+            if resource_dst.size < shard_bytes || resource_scratch.size < resource_src.size {
+                return Err(ServerError::Generic {
+                    reason: "reduce_scatter destination or scratch buffer is undersized".into(),
+                    backtrace: BackTrace::capture(),
+                });
+            }
+
+            let communication = self.collective_stream(stream_id, stream)?;
+            if shard_bytes == 0 {
+                return Ok(());
+            }
+
+            if world == 1 {
+                if resource_dst.ptr != resource_src.ptr {
+                    let status = unsafe {
+                        cudarc::driver::sys::cuMemcpyDtoDAsync_v2(
+                            resource_dst.ptr,
+                            resource_src.ptr,
+                            shard_bytes as usize,
+                            communication,
+                        )
+                    };
+                    if status != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+                        return Err(ServerError::Generic {
+                            reason: format!("cuMemcpyDtoDAsync_v2 failed in reduce_scatter: {status:?}"),
+                            backtrace: BackTrace::capture(),
+                        });
+                    }
+                }
+                return Ok(());
+            }
+
+            let comm = *self
+                .communicators
+                .get(&CommunicationId::from(sorted))
+                .ok_or_else(|| graph::error("Collective communicator is not initialized"))?;
+            let (nccl_dtype, count) = try_nccl_dtype_count(dtype, resource_src.size, false)?;
+            unsafe {
+                cudarc::nccl::result::all_reduce(
+                    resource_src.ptr as *const _,
+                    resource_scratch.ptr as *mut _,
+                    count,
+                    nccl_dtype,
+                    to_nccl_op(op),
+                    comm,
+                    communication as _,
+                )
+                .map_err(|e| ServerError::Generic {
+                    reason: format!("NCCL reduce_scatter reduction failed: {e:?}"),
+                    backtrace: BackTrace::capture(),
+                })?;
+                let status = cudarc::driver::sys::cuMemcpyDtoDAsync_v2(
+                    resource_dst.ptr,
+                    resource_scratch.ptr + (my_rank as u64) * shard_bytes,
+                    shard_bytes as usize,
+                    communication,
+                );
+                if status != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+                    return Err(ServerError::Generic {
+                        reason: format!("cuMemcpyDtoDAsync_v2 failed in reduce_scatter: {status:?}"),
+                        backtrace: BackTrace::capture(),
+                    });
+                }
+            }
+            Ok(())
+        })();
+        self.collective_result(stream_id, &writes, result)
+    }
+
+    fn broadcast(
+        &mut self,
+        src: Binding,
+        dst: Binding,
+        dtype: ElemType,
+        stream_id: StreamId,
+        root: DeviceId,
+        device_ids: Vec<DeviceId>,
+    ) -> Result<(), ServerError> {
+        let writes = [dst.clone()];
+        let result = (|| {
+            if let Some(error) = src.failure().or_else(|| dst.failure()) {
+                return Err(error);
+            }
+            let mut sorted = device_ids;
+            sorted.sort();
+            let my_rank = sorted
+                .iter()
+                .position(|id| id.index_id == self.device_id.index_id)
+                .ok_or_else(|| ServerError::Generic {
+                    reason: "Device peer ID is not in broadcast device_ids".into(),
+                    backtrace: BackTrace::capture(),
+                })?;
+            let root_rank = sorted
+                .iter()
+                .position(|id| id.index_id == root.index_id)
+                .ok_or_else(|| ServerError::Generic {
+                    reason: "Broadcast root ID is not in device_ids".into(),
+                    backtrace: BackTrace::capture(),
+                })?;
+
+            let mut cmd = self.command(
+                stream_id,
+                [&src, &dst].into_iter(),
+                StreamErrorMode {
+                    ignore: false,
+                    flush: false,
+                },
+            )?;
+            cmd.streams.current().capture.record_write(&dst);
+            let resource_src = cmd.resource(src)?;
+            let resource_dst = cmd.resource(dst)?;
+            let stream = cmd.streams.current().sys;
+            core::mem::drop(cmd);
+
+            let bytes = resource_dst.size;
+            if my_rank == root_rank && resource_src.size < bytes {
+                return Err(ServerError::Generic {
+                    reason: "Broadcast root source buffer smaller than destination".into(),
+                    backtrace: BackTrace::capture(),
+                });
+            }
+
+            let communication = self.collective_stream(stream_id, stream)?;
+            if bytes == 0 {
+                return Ok(());
+            }
+
+            if my_rank == root_rank && resource_src.ptr != resource_dst.ptr {
+                let status = unsafe {
+                    cudarc::driver::sys::cuMemcpyDtoDAsync_v2(
+                        resource_dst.ptr,
+                        resource_src.ptr,
+                        bytes as usize,
+                        communication,
+                    )
+                };
+                if status != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+                    return Err(ServerError::Generic {
+                        reason: format!("cuMemcpyDtoDAsync_v2 failed in broadcast: {status:?}"),
+                        backtrace: BackTrace::capture(),
+                    });
+                }
+            }
+
+            if sorted.len() > 1 {
+                let comm = *self
+                    .communicators
+                    .get(&CommunicationId::from(sorted.clone()))
+                    .ok_or_else(|| graph::error("Collective communicator is not initialized"))?;
+                let (nccl_dtype, count) = try_nccl_dtype_count(dtype, bytes, true)?;
+                unsafe {
+                    if my_rank == root_rank {
+                        for peer_rank in 0..sorted.len() {
+                            if peer_rank != root_rank {
+                                cudarc::nccl::result::send(
+                                    resource_src.ptr as *const _,
+                                    count,
+                                    nccl_dtype,
+                                    peer_rank as i32,
+                                    comm,
+                                    communication as _,
+                                )
+                                .map_err(|e| ServerError::Generic {
+                                    reason: format!("NCCL broadcast send failed: {e:?}"),
+                                    backtrace: BackTrace::capture(),
+                                })?;
+                            }
+                        }
+                    } else {
+                        cudarc::nccl::result::recv(
+                            resource_dst.ptr as *mut _,
+                            count,
+                            nccl_dtype,
+                            root_rank as i32,
+                            comm,
+                            communication as _,
+                        )
+                        .map_err(|e| ServerError::Generic {
+                            reason: format!("NCCL broadcast recv failed: {e:?}"),
+                            backtrace: BackTrace::capture(),
+                        })?;
+                    }
+                }
+            }
+            Ok(())
         })();
         self.collective_result(stream_id, &writes, result)
     }
@@ -556,10 +924,13 @@ impl ServerCommunication for CudaServer {
         let rank_dst = device_ids
             .iter()
             .position(|id| id.index_id != self.device_id.index_id)
-            .unwrap() as i32;
+            .ok_or_else(|| ServerError::Generic {
+                reason: "Send destination cannot match local device ID".into(),
+                backtrace: BackTrace::capture(),
+            })? as i32;
 
         // Perform the `send` operation.
-        let (nccl_dtype, count) = get_nccl_dtype_count(dtype, resource.size);
+        let (nccl_dtype, count) = try_nccl_dtype_count(dtype, resource.size, true)?;
         // SAFETY: `resource.ptr` is a valid device pointer.
         // `comm` is a valid NCCL communicator initialized via `comm_init_rank`.
         // `communication` is the ordinary or capture-owned collective stream.
@@ -624,10 +995,13 @@ impl ServerCommunication for CudaServer {
         let rank_src = device_ids
             .iter()
             .position(|id| id.index_id != self.device_id.index_id)
-            .unwrap() as i32;
+            .ok_or_else(|| ServerError::Generic {
+                reason: "Receive source cannot match local device ID".into(),
+                backtrace: BackTrace::capture(),
+            })? as i32;
 
         // Perform the `recv` operation.
-        let (nccl_dtype, count) = get_nccl_dtype_count(dtype, resource_dst.size);
+        let (nccl_dtype, count) = try_nccl_dtype_count(dtype, resource_dst.size, true)?;
         // SAFETY: `resource.ptr` is a valid device pointer.
         // `comm` is a valid NCCL communicator initialized via `comm_init_rank`.
         // `communication` is the ordinary or capture-owned collective stream.
@@ -907,6 +1281,8 @@ impl CudaServer {
                 .map(|s| *s as u64 * map.storage_ty.size() as u64)
                 .collect();
             let elem_stride: Vec<_> = map.elem_stride.iter().rev().map(|s| *s as u32).collect();
+            let cuda_dtype = elem_to_tensor_map_type(map.storage_ty)?;
+            let cuda_swizzle = swizzle_to_cuda(map.swizzle)?;
 
             match &map.format {
                 // SAFETY: `map_ptr` is a zeroed `MaybeUninit<CUtensorMap>`. `device_ptr` is a
@@ -918,7 +1294,7 @@ impl CudaServer {
 
                     cuTensorMapEncodeTiled(
                         map_ptr.as_mut_ptr(),
-                        elem_to_tensor_map_type(map.storage_ty),
+                        cuda_dtype,
                         map.metadata.rank() as u32,
                         device_ptr,
                         shape.as_ptr(),
@@ -926,7 +1302,7 @@ impl CudaServer {
                         tile_size.as_ptr(),
                         elem_stride.as_ptr(),
                         interleave_to_cuda(map.interleave),
-                        swizzle_to_cuda(map.swizzle),
+                        cuda_swizzle,
                         prefetch_to_cuda(map.prefetch),
                         oob_to_cuda(map.oob_fill),
                     )
@@ -954,7 +1330,7 @@ impl CudaServer {
 
                     cuTensorMapEncodeIm2col(
                         map_ptr.as_mut_ptr(),
-                        elem_to_tensor_map_type(map.storage_ty),
+                        cuda_dtype,
                         map.metadata.rank() as u32,
                         device_ptr,
                         shape.as_ptr(),
@@ -965,7 +1341,7 @@ impl CudaServer {
                         args.pixels_per_column,
                         elem_stride.as_ptr(),
                         interleave_to_cuda(map.interleave),
-                        swizzle_to_cuda(map.swizzle),
+                        cuda_swizzle,
                         prefetch_to_cuda(map.prefetch),
                         oob_to_cuda(map.oob_fill),
                     )
@@ -998,7 +1374,7 @@ impl CudaServer {
                     };
                     cuTensorMapEncodeIm2colWide(
                         map_ptr.as_mut_ptr(),
-                        elem_to_tensor_map_type(map.storage_ty),
+                        cuda_dtype,
                         map.metadata.rank() as u32,
                         device_ptr,
                         shape.as_ptr(),
@@ -1010,7 +1386,7 @@ impl CudaServer {
                         elem_stride.as_ptr(),
                         interleave_to_cuda(map.interleave),
                         CUtensorMapIm2ColWideMode::CU_TENSOR_MAP_IM2COL_WIDE_MODE_W,
-                        swizzle_to_cuda(map.swizzle),
+                        cuda_swizzle,
                         prefetch_to_cuda(map.prefetch),
                         oob_to_cuda(map.oob_fill),
                     )
@@ -1082,13 +1458,14 @@ impl CudaServer {
     }
 }
 
-fn elem_to_tensor_map_type(ty: StorageType) -> CUtensorMapDataType {
+fn elem_to_tensor_map_type(ty: StorageType) -> Result<CUtensorMapDataType, ServerError> {
     use cudarc::driver::sys::CUtensorMapDataType::*;
-    match ty {
+    let mapped = match ty {
         // packed fp4 should be treated as single 4-bit values to simplify indexing/shape handling
         // So a tile of width 16 with fp4 elements is 8 x fp4x2 elements wide.
         #[cfg(cuda_12080)]
         StorageType::Packed(ty, 2) if ty.size_bits() == 4 => CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN8B,
+        StorageType::Scalar(ElemType::Bool) => CU_TENSOR_MAP_DATA_TYPE_UINT8,
         StorageType::Scalar(ElemType::Float(kind)) => match kind {
             // There's no special handling for FP8, so load as u8. `0u8 == 0.0` when reinterpreting.
             FloatKind::E2M1 // single fp4s are padded to a full byte
@@ -1116,8 +1493,15 @@ fn elem_to_tensor_map_type(ty: StorageType) -> CUtensorMapDataType {
             UIntKind::U32 => CU_TENSOR_MAP_DATA_TYPE_UINT32,
             UIntKind::U64 => CU_TENSOR_MAP_DATA_TYPE_UINT64,
         },
-        _ => unimplemented!("Not supported for tensor map type"),
-    }
+        other => {
+            return Err(LaunchError::Unknown {
+                reason: format!("Storage type {other:?} is not supported for CUDA tensor map"),
+                backtrace: BackTrace::capture(),
+            }
+            .into());
+        }
+    };
+    Ok(mapped)
 }
 
 fn interleave_to_cuda(interleave: TensorMapInterleave) -> CUtensorMapInterleave {
@@ -1129,9 +1513,9 @@ fn interleave_to_cuda(interleave: TensorMapInterleave) -> CUtensorMapInterleave 
     }
 }
 
-fn swizzle_to_cuda(swizzle: TensorMapSwizzle) -> CUtensorMapSwizzle {
+fn swizzle_to_cuda(swizzle: TensorMapSwizzle) -> Result<CUtensorMapSwizzle, ServerError> {
     use cudarc::driver::sys::CUtensorMapSwizzle::*;
-    match swizzle {
+    let mapped = match swizzle {
         TensorMapSwizzle::None => CU_TENSOR_MAP_SWIZZLE_NONE,
         TensorMapSwizzle::B32 => CU_TENSOR_MAP_SWIZZLE_32B,
         TensorMapSwizzle::B64 => CU_TENSOR_MAP_SWIZZLE_64B,
@@ -1143,8 +1527,15 @@ fn swizzle_to_cuda(swizzle: TensorMapSwizzle) -> CUtensorMapSwizzle {
         #[cfg(cuda_12080)]
         TensorMapSwizzle::B128Atom64B => CU_TENSOR_MAP_SWIZZLE_128B_ATOM_64B,
         #[cfg(not(cuda_12080))]
-        _ => unimplemented!("Swizzle atomicity requires CUDA 12.8 or higher"),
-    }
+        other => {
+            return Err(LaunchError::Unknown {
+                reason: format!("Tensor map swizzle {other:?} requires CUDA 12.8 or higher"),
+                backtrace: BackTrace::capture(),
+            }
+            .into());
+        }
+    };
+    Ok(mapped)
 }
 
 fn prefetch_to_cuda(prefetch: TensorMapPrefetch) -> CUtensorMapL2promotion {

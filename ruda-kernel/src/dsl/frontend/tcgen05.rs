@@ -108,6 +108,121 @@ pub fn load(address: u32) -> Array<f32> {
     })
 }
 
+/// Load `columns` (`1, 2, 4, 8, 16, 32, 64, 128`) FP32 columns from TMEM into registers.
+#[ruda]
+pub fn load_columns(address: u32, #[comptime] columns: u32) -> Array<f32> {
+    intrinsic!(|scope| {
+        let out = Array::<f32>::__expand_new(scope, columns as usize);
+        scope.register(Instruction::new(
+            CoopMma::Blackwell {
+                kind: Tcgen05Op::Load { columns },
+                args: vec![*address.expand],
+            },
+            *out.expand,
+        ));
+        out
+    })
+}
+
+/// Store `columns` (`1, 2, 4, 8, 16, 32, 64, 128`) FP32 registers into TMEM.
+#[ruda]
+pub fn store_columns(address: u32, values: &Array<f32>, #[comptime] columns: u32) {
+    intrinsic!(|scope| {
+        let out = scope.create_local(u32::as_type(scope));
+        scope.register(Instruction::new(
+            CoopMma::Blackwell {
+                kind: Tcgen05Op::Store { columns },
+                args: vec![*address.expand, *values.expand],
+            },
+            *out,
+        ));
+    })
+}
+
+/// Two-CTA (`cta_group::2`) cooperative TMEM allocation across a cluster CTA pair.
+#[ruda]
+pub fn allocate_2cta(destination: &mut SliceMut<u32>, #[comptime] columns: u32) {
+    intrinsic!(|scope| {
+        let (buffer, offset) = destination.__to_raw_parts();
+        let out = scope.create_local(u32::as_type(scope));
+        scope.register(Instruction::new(
+            CoopMma::Blackwell {
+                kind: Tcgen05Op::Allocate2Cta { columns },
+                args: vec![buffer, offset],
+            },
+            *out,
+        ));
+    })
+}
+
+#[ruda]
+pub fn deallocate_2cta(address: u32, #[comptime] columns: u32) {
+    intrinsic!(|scope| {
+        let out = scope.create_local(u32::as_type(scope));
+        scope.register(Instruction::new(
+            CoopMma::Blackwell {
+                kind: Tcgen05Op::Deallocate2Cta { columns },
+                args: vec![*address.expand],
+            },
+            *out,
+        ));
+    })
+}
+
+#[ruda]
+pub fn relinquish_2cta() {
+    intrinsic!(|scope| {
+        let out = scope.create_local(u32::as_type(scope));
+        scope.register(Instruction::new(
+            CoopMma::Blackwell {
+                kind: Tcgen05Op::Relinquish2Cta,
+                args: vec![],
+            },
+            *out,
+        ));
+    })
+}
+
+/// Two-CTA (`cta_group::2`, M=256) cooperative MMA (`0`: f16, `1`: bf16, `2`: tf32,
+/// `3`: e4m3, `4`: e5m2).
+#[ruda]
+pub fn mma_2cta(
+    address: u32,
+    a: u64,
+    b: u64,
+    accumulate: bool,
+    #[comptime] n: u32,
+    #[comptime] kind: u32,
+    #[comptime] a_mn: bool,
+    #[comptime] b_mn: bool,
+) {
+    intrinsic!(|scope| {
+        let out = scope.create_local(u32::as_type(scope));
+        scope.register(Instruction::new(
+            CoopMma::Blackwell {
+                kind: Tcgen05Op::Mma2Cta { n, kind, a_mn, b_mn },
+                args: vec![*address.expand, *a.expand, *b.expand, *accumulate.expand],
+            },
+            *out,
+        ));
+    })
+}
+
+/// Commit a `cta_group::2` MMA wave, optionally multicasting arrival across `multicast_mask`.
+#[ruda]
+pub fn commit_2cta(completion: &barrier::Barrier, #[comptime] multicast_mask: u16) {
+    intrinsic!(|scope| {
+        let out = scope.create_local(u32::as_type(scope));
+        scope.register(Instruction::new(
+            CoopMma::Blackwell {
+                kind: Tcgen05Op::Commit2Cta { multicast_mask },
+                args: vec![*completion.expand],
+            },
+            *out,
+        ));
+    })
+}
+
 #[ruda]
 pub fn fence(#[comptime] before: bool) {
     intrinsic!(|scope| {

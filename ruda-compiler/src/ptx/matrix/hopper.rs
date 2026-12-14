@@ -48,8 +48,11 @@ impl Emitter {
         }
         self.architecture_specific = true;
         let arity = match kind {
-            Tcgen05Op::WgmmaDescriptor => 2,
-            Tcgen05Op::Wgmma { .. } => 4,
+            Tcgen05Op::WgmmaDescriptor | Tcgen05Op::WgmmaDescriptorStrided { .. } => 2,
+            Tcgen05Op::Wgmma { .. }
+            | Tcgen05Op::WgmmaKind { .. }
+            | Tcgen05Op::WgmmaFp8 { .. }
+            | Tcgen05Op::WgmmaRegA { .. } => 4,
             _ => 0,
         };
         if args.len() != arity { return Err(invalid("warpgroup operand count mismatch")); }
@@ -69,29 +72,76 @@ impl Emitter {
                 self.line(format!("or.b64 {dst}, {dst}, {bits};"));
                 return Ok(());
             }
+            Tcgen05Op::WgmmaDescriptorStrided { lbo, sbo, swizzle } => {
+                if !matches!(Scalar::memory_element(args[0].ty)?.bytes(), 1 | 2 | 4) {
+                    return Err(invalid("SM90 descriptor requires 8/16/32-bit shared storage"));
+                }
+                if swizzle > 3 || lbo % 16 != 0 || sbo % 16 != 0 || (lbo >> 4) >= (1 << 14) || (sbo >> 4) >= (1 << 14) {
+                    return Err(invalid("SM90 descriptor offsets must be 16-byte multiples below 256 KiB and swizzle <= 3"));
+                }
+                let (address, space) = self.matrix_address(args[0], args[1], Some(1), false)?;
+                if space != "shared" { return Err(invalid("SM90 descriptor requires shared storage")); }
+                let dst = self.destination(out)?;
+                self.line(format!("shr.u64 {dst}, {address}, 4;"));
+                self.line(format!("and.b64 {dst}, {dst}, 16383;"));
+                let bits = (u64::from(lbo >> 4) << 16)
+                    | (u64::from(sbo >> 4) << 32)
+                    | (u64::from(swizzle) << 62);
+                self.line(format!("or.b64 {dst}, {dst}, {bits};"));
+                return Ok(());
+            }
             Tcgen05Op::Wgmma { n, kind } => {
-                if n < 8 || n > 256 || n % 8 != 0 || kind > 1 {
+                if kind > 1 {
                     return Err(invalid("invalid SM90 wgmma shape or kind"));
                 }
-                if out != args[0] {
-                    return Err(invalid("wgmma updates its accumulator in place"));
-                }
-                if Scalar::of(args[0].ty.with_vector_size(1))? != Scalar::F32 {
-                    return Err(invalid("wgmma accumulator must hold F32 elements"));
-                }
-                let registers = self.array_registers(args[0])?
-                    .ok_or_else(|| invalid("wgmma accumulator must be a constant-indexed register array"))?;
-                if registers.len() != (n / 2) as usize {
-                    return Err(invalid("wgmma accumulator length must be n / 2"));
-                }
+                self.emit_wgmma_shared(out, &args, n, kind, false, false)?;
+                return Ok(());
+            }
+            Tcgen05Op::WgmmaKind { n, kind, a_mn, b_mn } => {
+                self.emit_wgmma_shared(out, &args, n, kind, a_mn, b_mn)?;
+                return Ok(());
+            }
+            Tcgen05Op::WgmmaFp8 { n, e5m2_a, e5m2_b } => {
+                let registers = self.wgmma_accumulator(out, args[0], n)?;
                 let a = self.value(args[1])?;
                 let b = self.value(args[2])?;
                 let accumulate = self.value(args[3])?;
-                let element = if kind == 1 { "bf16" } else { "f16" };
+                let elem_a = if e5m2_a { "e5m2" } else { "e4m3" };
+                let elem_b = if e5m2_b { "e5m2" } else { "e4m3" };
                 self.line(format!(
-                    "wgmma.mma_async.sync.aligned.m64n{n}k16.f32.{element}.{element} {{{}}}, {a}, {b}, {accumulate}, 1, 1, 0, 0;",
+                    "wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{elem_a}.{elem_b} {{{}}}, {a}, {b}, {accumulate}, 1, 1;",
                     registers.join(", ")
                 ));
+                return Ok(());
+            }
+            Tcgen05Op::WgmmaRegA { n, kind, b_mn } => {
+                let registers = self.wgmma_accumulator(out, args[0], n)?;
+                let a_regs = self.matrix_read_registers(args[1], 4)?;
+                let b = self.value(args[2])?;
+                let accumulate = self.value(args[3])?;
+                match kind {
+                    0 | 1 => {
+                        let element = if kind == 1 { "bf16" } else { "f16" };
+                        self.line(format!(
+                            "wgmma.mma_async.sync.aligned.m64n{n}k16.f32.{element}.{element} {{{}}}, {{{}}}, {b}, {accumulate}, 1, 1, {};",
+                            registers.join(", "),
+                            a_regs.join(", "),
+                            u32::from(b_mn)
+                        ));
+                    }
+                    3 | 4 => {
+                        if b_mn {
+                            return Err(invalid("SM90 FP8 wgmma requires K-major B descriptor"));
+                        }
+                        let element = if kind == 4 { "e5m2" } else { "e4m3" };
+                        self.line(format!(
+                            "wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{element}.{element} {{{}}}, {{{}}}, {b}, {accumulate}, 1, 1;",
+                            registers.join(", "),
+                            a_regs.join(", ")
+                        ));
+                    }
+                    _ => return Err(invalid("invalid SM90 register-A wgmma kind")),
+                }
                 return Ok(());
             }
             Tcgen05Op::WgmmaFence => self.line("wgmma.fence.sync.aligned;"),
@@ -112,6 +162,72 @@ impl Emitter {
         }
         let dst = self.destination(out)?;
         self.line(format!("mov.u32 {dst}, 0;"));
+        Ok(())
+    }
+
+    fn wgmma_accumulator(&mut self, out: Variable, acc: Variable, n: u32) -> Result<Vec<String>> {
+        if !(8..=256).contains(&n) || n % 8 != 0 {
+            return Err(invalid("invalid SM90 wgmma shape or kind"));
+        }
+        if out != acc {
+            return Err(invalid("wgmma updates its accumulator in place"));
+        }
+        if Scalar::of(acc.ty.with_vector_size(1))? != Scalar::F32 {
+            return Err(invalid("wgmma accumulator must hold F32 elements"));
+        }
+        let registers = self
+            .array_registers(acc)?
+            .ok_or_else(|| invalid("wgmma accumulator must be a constant-indexed register array"))?;
+        if registers.len() != (n / 2) as usize {
+            return Err(invalid("wgmma accumulator length must be n / 2"));
+        }
+        Ok(registers)
+    }
+
+    fn emit_wgmma_shared(
+        &mut self,
+        out: Variable,
+        args: &[Variable],
+        n: u32,
+        kind: u32,
+        a_mn: bool,
+        b_mn: bool,
+    ) -> Result<()> {
+        let registers = self.wgmma_accumulator(out, args[0], n)?;
+        let a = self.value(args[1])?;
+        let b = self.value(args[2])?;
+        let accumulate = self.value(args[3])?;
+        match kind {
+            0 | 1 => {
+                let element = if kind == 1 { "bf16" } else { "f16" };
+                self.line(format!(
+                    "wgmma.mma_async.sync.aligned.m64n{n}k16.f32.{element}.{element} {{{}}}, {a}, {b}, {accumulate}, 1, 1, {}, {};",
+                    registers.join(", "),
+                    u32::from(a_mn),
+                    u32::from(b_mn)
+                ));
+            }
+            2 => {
+                if a_mn || b_mn {
+                    return Err(invalid("SM90 TF32 wgmma requires K-major operands"));
+                }
+                self.line(format!(
+                    "wgmma.mma_async.sync.aligned.m64n{n}k8.f32.tf32.tf32 {{{}}}, {a}, {b}, {accumulate}, 1, 1;",
+                    registers.join(", ")
+                ));
+            }
+            3 | 4 => {
+                if a_mn || b_mn {
+                    return Err(invalid("SM90 FP8 wgmma requires K-major operands"));
+                }
+                let element = if kind == 4 { "e5m2" } else { "e4m3" };
+                self.line(format!(
+                    "wgmma.mma_async.sync.aligned.m64n{n}k32.f32.{element}.{element} {{{}}}, {a}, {b}, {accumulate}, 1, 1;",
+                    registers.join(", ")
+                ));
+            }
+            _ => return Err(invalid("invalid SM90 wgmma shape or kind")),
+        }
         Ok(())
     }
 }

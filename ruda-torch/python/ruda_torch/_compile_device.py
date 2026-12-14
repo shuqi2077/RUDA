@@ -3,20 +3,23 @@ from contextlib import contextmanager
 
 import torch
 
+from .device_api import (
+    device_context,
+    exchange_current_device,
+    get_current_device,
+    normalize_device_index,
+    query_device_count,
+    set_current_device,
+)
+
+
+def _count():
+    from . import _C
+    return query_device_count(_C)
+
 
 def _device_index(device):
-    if device is None:
-        return 0
-    if type(device) is int:
-        index = device
-    else:
-        value = torch.device(device)
-        if value.type != 'ruda':
-            raise ValueError('expected a ruda device')
-        index = 0 if value.index is None else value.index
-    if index != 0:
-        raise ValueError('RUDA currently exposes only ruda:0')
-    return index
+    return normalize_device_index(device, allow_none=True, count=_count())
 
 
 def register_device_interface():
@@ -36,26 +39,29 @@ def register_device_interface():
         @staticmethod
         @contextmanager
         def device(device):
-            _device_index(device)
-            yield
+            from . import _C
+            with device_context(device, count=query_device_count(_C), c_ext=_C):
+                yield
 
         @staticmethod
         def current_device():
-            return 0
+            return get_current_device(count=_count())
 
         @staticmethod
         def set_device(device):
-            _device_index(device)
+            from . import _C
+            set_current_device(device, count=query_device_count(_C), c_ext=_C)
 
         @staticmethod
         def exchange_device(device):
-            return _device_index(device)
+            from . import _C
+            return exchange_current_device(device, count=query_device_count(_C), c_ext=_C)
 
         maybe_exchange_device = exchange_device
 
         @staticmethod
         def device_count():
-            return 1
+            return _count()
 
         @staticmethod
         def is_available():
@@ -66,10 +72,11 @@ def register_device_interface():
         def synchronize(device=None):
             _device_index(device)
             from . import synchronize
-            synchronize()
+            synchronize(device)
 
         @staticmethod
         def is_bf16_supported(including_emulation=False):
+            _ = including_emulation
             return True
 
     register_interface_for_device('ruda', RudaInterface)

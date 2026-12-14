@@ -328,6 +328,12 @@ pub enum Collective {
     CommInit,
     /// Reduce a buffer across a group.
     AllReduce,
+    /// Gather equal-sized buffers from all devices in rank order.
+    AllGather,
+    /// Reduce equal-sized buffers across all devices and scatter each device's shard.
+    ReduceScatter,
+    /// Broadcast a buffer from one root device to all devices in the group.
+    Broadcast,
     /// Send a buffer to another device.
     Send,
     /// Receive a buffer from another device.
@@ -341,6 +347,9 @@ impl core::fmt::Display for Collective {
         f.write_str(match self {
             Self::CommInit => "comm_init",
             Self::AllReduce => "all_reduce",
+            Self::AllGather => "all_gather",
+            Self::ReduceScatter => "reduce_scatter",
+            Self::Broadcast => "broadcast",
             Self::Send => "send",
             Self::Recv => "recv",
             Self::SyncCollective => "sync_collective",
@@ -745,6 +754,50 @@ pub trait ServerCommunication {
         device_ids: Vec<DeviceId>,
     ) -> Result<(), ServerError> {
         Err(ServerError::no_device_transport(Collective::AllReduce))
+    }
+
+    /// Gather equal-sized contiguous buffers from every device in `device_ids` (sorted by device
+    /// index order) into `dst`.
+    #[allow(unused_variables)]
+    fn all_gather(
+        &mut self,
+        src: Binding,
+        dst: Binding,
+        dtype: ElemType,
+        stream_id: StreamId,
+        device_ids: Vec<DeviceId>,
+    ) -> Result<(), ServerError> {
+        Err(ServerError::no_device_transport(Collective::AllGather))
+    }
+
+    /// Reduce `src` across `device_ids` using `op` and write this device's shard into `dst`,
+    /// using `scratch` as a stream-ordered workspace of the same byte size as `src`.
+    #[allow(unused_variables)]
+    fn reduce_scatter(
+        &mut self,
+        src: Binding,
+        dst: Binding,
+        scratch: Binding,
+        dtype: ElemType,
+        stream_id: StreamId,
+        op: ReduceOperation,
+        device_ids: Vec<DeviceId>,
+    ) -> Result<(), ServerError> {
+        Err(ServerError::no_device_transport(Collective::ReduceScatter))
+    }
+
+    /// Broadcast `src` on `root` into `dst` on every participating device in `device_ids`.
+    #[allow(unused_variables)]
+    fn broadcast(
+        &mut self,
+        src: Binding,
+        dst: Binding,
+        dtype: ElemType,
+        stream_id: StreamId,
+        root: DeviceId,
+        device_ids: Vec<DeviceId>,
+    ) -> Result<(), ServerError> {
+        Err(ServerError::no_device_transport(Collective::Broadcast))
     }
 
     /// Sends data from this server to a destination server.

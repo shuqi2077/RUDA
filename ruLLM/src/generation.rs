@@ -9,7 +9,11 @@ use std::error::Error;
 use std::fmt::{Display, Formatter};
 
 mod awq;
+pub mod constraints;
 mod control;
+pub use constraints::{
+    JsonGrammarState, JsonRootKind, JsonSchemaSpec, LogitBiasMap, TokenConstraintMask,
+};
 use control::StopSequenceMatcher;
 pub use control::{
     ControlledGenerationOutput, GenerationCancellation, GenerationControl, GenerationEvent,

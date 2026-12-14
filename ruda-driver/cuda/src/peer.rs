@@ -101,6 +101,58 @@ impl PeerBuffer {
     pub fn client(&self) -> &ComputeClient<CudaRuntime> {
         &self.client
     }
+
+    /// Enqueue a stream-ordered device-to-device copy from a native GPU address into this
+    /// IPC-exportable peer buffer at `dst_byte_offset` without blocking the host.
+    ///
+    /// # Safety
+    /// `src_device_ptr` must remain valid and immutable on the stream until the queued copy
+    /// completes.
+    pub unsafe fn copy_from_ptr_async(
+        &self,
+        dst_byte_offset: usize,
+        src_device_ptr: u64,
+        bytes: usize,
+    ) -> Result<(), ServerError> {
+        if dst_byte_offset.checked_add(bytes).is_none_or(|end| end > self.bytes) {
+            return Err(error("peer buffer destination copy range out of bounds"));
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        let dst = self.pointer + dst_byte_offset as u64;
+        unsafe {
+            interop::enqueue_client(&self.client, move |s| {
+                status(cuMemcpyDtoDAsync_v2(dst, src_device_ptr, bytes, s.stream as CUstream))
+            })
+        }
+    }
+
+    /// Enqueue a stream-ordered device-to-device copy from this peer buffer (including an
+    /// imported remote rank's IPC buffer) at `src_byte_offset` into `dst_device_ptr`.
+    ///
+    /// # Safety
+    /// `dst_device_ptr` must remain valid and exclusively writable on the stream until the
+    /// queued copy completes, and any remote producer write must be ordered via [`PeerEvent`].
+    pub unsafe fn copy_to_ptr_async(
+        &self,
+        src_byte_offset: usize,
+        dst_device_ptr: u64,
+        bytes: usize,
+    ) -> Result<(), ServerError> {
+        if src_byte_offset.checked_add(bytes).is_none_or(|end| end > self.bytes) {
+            return Err(error("peer buffer source copy range out of bounds"));
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        let src = self.pointer + src_byte_offset as u64;
+        unsafe {
+            interop::enqueue_client(&self.client, move |s| {
+                status(cuMemcpyDtoDAsync_v2(dst_device_ptr, src, bytes, s.stream as CUstream))
+            })
+        }
+    }
 }
 impl Drop for PeerBuffer {
     fn drop(&mut self) {

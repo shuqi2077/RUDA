@@ -116,6 +116,106 @@ if hasattr(_native, "ruda_torch_factory_api_version") and hasattr(_C, "initializ
     _factory_available = True
 
 
+from .device_api import (
+    RudaDeviceProperties,
+    compute_memory_stats as _compute_memory_stats,
+    device_context as _device_context,
+    device_of_context as _device_of_context,
+    exchange_current_device as _exchange_current_device,
+    get_current_device as _get_current_device,
+    get_device_properties_for as _get_device_properties_for,
+    mem_get_info_for as _mem_get_info_for,
+    normalize_device_index as _normalize_device_index_impl,
+    query_device_count as _query_device_count,
+    reset_peak_stats as _reset_peak_stats,
+    set_current_device as _set_current_device,
+)
+
+
+def is_available():
+    return True
+
+
+def is_initialized():
+    """The native bridge is initialized before the device module is registered."""
+    return True
+
+
+def _lazy_init():
+    # Importing this module already performs native ABI checks/initialization.
+    return None
+
+
+def device_count():
+    return _query_device_count(_C)
+
+
+def _normalize_device_index(device=None, *, allow_none=True):
+    return _normalize_device_index_impl(device, allow_none=allow_none, count=device_count())
+
+
+def current_device():
+    return _get_current_device(count=device_count())
+
+
+def set_device(device):
+    _set_current_device(device, count=device_count(), c_ext=_C)
+
+
+def exchange_device(device):
+    return _exchange_current_device(device, count=device_count(), c_ext=_C)
+
+
+def _is_in_bad_fork():
+    return False
+
+
+def get_amp_supported_dtype():
+    """Dtypes accepted by torch.autocast(device_type="ruda")."""
+    return [torch.float16, torch.bfloat16]
+
+
+def is_bf16_supported(including_emulation=False):
+    _ = including_emulation
+    return True
+
+
+def is_fp8_supported(device=None):
+    major, minor = get_device_capability(device)
+    return (major, minor) >= (8, 9)
+
+
+def get_device_properties(device=None):
+    idx = _normalize_device_index(device)
+    return _get_device_properties_for(idx)
+
+
+def get_device_name(device=None):
+    return get_device_properties(device).name
+
+
+def get_device_capability(device=None):
+    props = get_device_properties(device)
+    return (props.major, props.minor)
+
+
+def mem_get_info(device=None):
+    idx = _normalize_device_index(device)
+    return _mem_get_info_for(idx)
+
+
+def synchronize(device=None):
+    _normalize_device_index(device)
+    _C.synchronize()
+
+
+def empty_cache():
+    if hasattr(_C, "empty_cache"):
+        _C.empty_cache()
+    else:
+        _C.synchronize()
+
+
 if hasattr(_C, "default_generator"):
     def manual_seed_all(seed):
         _C.default_generator().manual_seed(seed)
@@ -124,44 +224,12 @@ if hasattr(_C, "default_generator"):
         manual_seed_all(seed)
 
     def get_rng_state(device=0):
-        if device not in (0, "ruda", "ruda:0", torch.device("ruda:0")):
-            raise ValueError("RUDA currently exposes only ruda:0")
+        _normalize_device_index(device)
         return _C.default_generator().get_state()
 
     def set_rng_state(state, device=0):
-        if device not in (0, "ruda", "ruda:0", torch.device("ruda:0")):
-            raise ValueError("RUDA currently exposes only ruda:0")
+        _normalize_device_index(device)
         _C.default_generator().set_state(state)
-
-
-def is_available():
-    return True
-
-def is_initialized():
-    """The native bridge is initialized before the device module is registered."""
-    return True
-
-def _lazy_init():
-    # Importing this module already performs native ABI checks/initialization.
-    return None
-
-def device_count():
-    return 1
-
-def current_device():
-    return 0
-
-def _is_in_bad_fork():
-    return False
-
-def get_amp_supported_dtype():
-    """Dtypes accepted by torch.autocast(device_type="ruda")."""
-    return [torch.float16, torch.bfloat16]
-
-def synchronize(device=None):
-    if device not in (None, 0, "ruda", "ruda:0", torch.device("ruda:0")):
-        raise ValueError("RUDA currently exposes only ruda:0")
-    _C.synchronize()
 
 torch._register_device_module("ruda", sys.modules[__name__])
 torch.utils.generate_methods_for_privateuse1_backend()
@@ -189,24 +257,32 @@ def manual_seed(seed):
     return default_generator.manual_seed(seed)
 
 def get_rng_state(device=None):
+    _normalize_device_index(device)
     return default_generator.get_state()
 
 def set_rng_state(state, device=None):
+    _normalize_device_index(device)
     default_generator.set_state(state)
 
 def get_rng_state_all():
-    return [get_rng_state()]
+    return [get_rng_state(idx) for idx in range(device_count())]
 
 def set_rng_state_all(states):
-    if len(states)!=1:
-        raise ValueError('RUDA exposes one process-local random generator')
-    set_rng_state(states[0])
+    expected = device_count()
+    if len(states) != expected:
+        raise ValueError(f'expected {expected} RNG state(s), got {len(states)}')
+    for idx, state in enumerate(states):
+        set_rng_state(state, device=idx)
 
 @contextmanager
 def device(index=None):
-    if index not in (None,0,'ruda','ruda:0',torch.device('ruda:0')):
-        raise ValueError('RUDA exposes only process-local ruda:0')
-    yield
+    with _device_context(index, count=device_count(), c_ext=_C):
+        yield
+
+@contextmanager
+def device_of(obj):
+    with _device_of_context(obj, count=device_count(), c_ext=_C):
+        yield
 
 _native.ruda_torch_counter.argtypes = [ctypes.c_uint32]
 _native.ruda_torch_counter.restype = ctypes.c_uint64
@@ -224,6 +300,32 @@ def execution_stats():
          "paged_backward_calls", "paged_backward_history_workspace_bytes_total",
          "paged_backward_placeholder_bytes_total", "paged_backward_ordered_calls",
          "paged_backward_ordered_workspace_allocations", "paged_backward_ordered_workspace_bytes_total"))}
+
+
+def memory_stats(device=None):
+    _normalize_device_index(device)
+    return _compute_memory_stats(execution_stats)
+
+
+def memory_allocated(device=None):
+    return memory_stats(device)["allocated_bytes.all.current"]
+
+
+def max_memory_allocated(device=None):
+    return memory_stats(device)["allocated_bytes.all.peak"]
+
+
+def memory_reserved(device=None):
+    return memory_stats(device)["reserved_bytes.all.current"]
+
+
+def max_memory_reserved(device=None):
+    return memory_stats(device)["reserved_bytes.all.peak"]
+
+
+def reset_peak_memory_stats(device=None):
+    _normalize_device_index(device)
+    _reset_peak_stats(_C)
 
 _spatial_accumulate_available = False
 if hasattr(_native,'ruda_torch_spatial_accumulate_api_version'):
@@ -498,6 +600,15 @@ if hasattr(_native, "ruda_torch_paged_backward_api_version") and hasattr(_C, "in
 
 # General model capture is layered above the additive native graph API.
 from .compiler import compile, make_backend, CompiledModel, CompiledFunction, NativeCoverageError, GraphExecutionError
+from ._compile_device import register_device_interface as _register_device_interface
+from .dynamo_backend import (
+    ruda_compile_backend,
+    register_dynamo_backend,
+    is_dynamo_backend_registered,
+    optimize_fx_graph,
+)
+_register_device_interface()
+register_dynamo_backend("ruda")
 
 from .quantization import LearnedFakeQuantize, learned_fake_quantize
 

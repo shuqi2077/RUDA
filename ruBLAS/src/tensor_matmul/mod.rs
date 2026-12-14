@@ -47,12 +47,17 @@ pub use gemv::{launch_gemv_low_precision, prepare_gemv_low_precision};
 pub use mma_pipeline::mma_pipeline as export_mma_pipeline;
 #[cfg(feature = "ptx-export")]
 pub use gemv::warp_gemv_vector as export_gemv_vector;
+pub use blackwell::prepare_fp8_async_gemm;
 #[cfg(feature = "ptx-export")]
 pub use blackwell::blackwell_gemm as export_blackwell_gemm;
 #[cfg(feature = "ptx-export")]
 pub use blackwell::blackwell_gemm_ws as export_blackwell_gemm_ws;
 #[cfg(feature = "ptx-export")]
+pub use blackwell::blackwell_fp8_gemm_ws as export_blackwell_fp8_gemm_ws;
+#[cfg(feature = "ptx-export")]
 pub use hopper::hopper_gemm as export_hopper_gemm;
+#[cfg(feature = "ptx-export")]
+pub use hopper::hopper_fp8_gemm as export_hopper_fp8_gemm;
 #[cfg(feature = "ptx-export")]
 pub use gemm_policy::async_stages as export_async_stages;
 #[cfg(feature = "ptx-export")]
