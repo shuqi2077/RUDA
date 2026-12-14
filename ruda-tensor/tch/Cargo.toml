@@ -64,7 +64,7 @@ optional = true
 
 [dependencies.ruda-tensor]
 path = ".."
-version = "0.21.95"
+version = "0.21.96"
 default-features = false
 
 [dependencies.ruda-core]
