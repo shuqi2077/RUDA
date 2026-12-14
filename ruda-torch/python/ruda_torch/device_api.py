@@ -104,7 +104,7 @@ def normalize_device_index(
     elif isinstance(device, (str, torch.device)):
         parsed = torch.device(device) if isinstance(device, str) else device
         if parsed.type != "ruda":
-            raise ValueError(f"expected a 'ruda' device, got {parsed!r}")
+            raise ValueError(f"expected a ruda device, got {parsed!r}")
         index = get_current_device(count=count) if parsed.index is None else int(parsed.index)
     else:
         raise TypeError(f"unsupported device specification: {device!r}")

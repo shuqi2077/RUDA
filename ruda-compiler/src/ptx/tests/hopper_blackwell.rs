@@ -88,20 +88,20 @@ fn blackwell_tcgen05_supports_variable_loads_stores_and_2cta_multicast() {
     k.options.cluster_dim = Some(RudaDim::new_1d(2));
     let smem_slot = *k.body.create_shared_array(Type::scalar(UIntKind::U32.into()), 4, Some(16));
     let smem_tile = *k.body.create_shared_array(Type::scalar(FloatKind::E4M3.into()), 4096, Some(1024));
-    let barrier = Variable::new(
-        VariableKind::Barrier {
-            id: 0,
-            level: BarrierLevel::Ruda,
-        },
-        Type::semantic(SemanticType::Barrier(BarrierLevel::Ruda)),
-    );
+    let barrier = *k.body.create_shared(OpaqueType::Barrier(BarrierLevel::Ruda));
+    let elected = *k.body.create_local(Type::Scalar(ElemType::Bool.into()));
     k.body.register(Instruction::new(
-        BarrierOps::Init {
-            is_elected: Variable::constant(ConstantValue::Bool(true), ElemType::Bool),
-            arrival_count: Variable::constant(ConstantValue::UInt(1), UIntKind::U32),
-        },
-        barrier,
+        Comparison::Equal(BinaryOperator {
+            lhs: Variable::builtin(Builtin::UnitPos, UIntKind::U32.into()),
+            rhs: 0u32.into(),
+        }),
+        elected,
     ));
+    k.body.register(BarrierOps::Init {
+        barrier,
+        is_elected: elected,
+        arrival_count: 1u32.into(),
+    });
 
     let zero = Variable::constant(ConstantValue::UInt(0), UIntKind::U32);
     let true_pred = Variable::constant(ConstantValue::Bool(true), ElemType::Bool);
