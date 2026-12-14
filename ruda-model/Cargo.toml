@@ -223,7 +223,7 @@ features = [ "alloc",]
 
 [target."cfg(target_has_atomic = \"ptr\")".dependencies.ruda-tensor-remote]
 path = "../ruda-tensor/remote"
-version = "0.21.69"
+version = "0.21.70"
 optional = true
 default-features = false
 
