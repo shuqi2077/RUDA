@@ -19,7 +19,7 @@ def _target(a):
 def _fill(a, target, op, parameters, generator, probabilities=None):
     words = target.numel() * (2 if target.dtype == torch.float64 and op != 433 else 1)
     tensors = [target] if probabilities is None else [probabilities, target]
-    with _reservation(generator, (words + 3) // 4) as state, torch.no_grad():
+    with _reservation(generator, (words + 3) // 4, target_device=target.device) as state, torch.no_grad():
         _C.scientific_call(op, tensors, state, parameters)
     return a
 

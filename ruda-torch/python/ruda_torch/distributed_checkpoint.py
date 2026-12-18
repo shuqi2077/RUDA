@@ -220,9 +220,10 @@ class DistributedCheckpoint:
                      'scaler': None if scaler is None else scaler.state_dict(),
                      'torch_rng': torch.get_rng_state()}
             if self.group.device_type == 'ruda':
-                state['cuda_rng'] = torch.cuda.get_rng_state(self.group.cuda_index)
+                if torch.cuda.is_available() and self.group.cuda_index is not None:
+                    state['cuda_rng'] = torch.cuda.get_rng_state(self.group.cuda_index)
                 from . import get_rng_state
-                state['ruda_rng'] = get_rng_state()
+                state['ruda_rng'] = get_rng_state(getattr(self.group, 'ruda_index', None))
             temporary = path.with_suffix('.next')
             with temporary.open('wb') as stream:
                 torch.save(_cpu(state), stream)
@@ -300,11 +301,11 @@ class DistributedCheckpoint:
         if scaler is not None:
             scaler.load_state_dict(state['scaler'])
         torch.set_rng_state(state['torch_rng'])
-        if 'cuda_rng' in state:
+        if 'cuda_rng' in state and state['cuda_rng'] is not None and torch.cuda.is_available() and self.group.cuda_index is not None:
             torch.cuda.set_rng_state(state['cuda_rng'], self.group.cuda_index)
         if 'ruda_rng' in state:
             from . import set_rng_state
-            set_rng_state(state['ruda_rng'])
+            set_rng_state(state['ruda_rng'], device=getattr(self.group, 'ruda_index', None))
         return state['step'], state['application']
 
     def _manifest(self, generation):

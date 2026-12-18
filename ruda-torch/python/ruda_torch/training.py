@@ -37,7 +37,9 @@ def _f32(value: float, name: str, *, positive=False, nonnegative=False) -> float
 
 
 def _tensor(x: torch.Tensor, name: str):
-    if not isinstance(x, torch.Tensor) or x.device.type != 'ruda' or x.device.index not in (None, 0):
+    from . import _C
+    from .device_api import is_valid_ruda_tensor_device
+    if not isinstance(x, torch.Tensor) or not is_valid_ruda_tensor_device(x.device, _C):
         raise ValueError(f"{name} must be a ruda:0 tensor; CPU fallback is disabled")
     if x.dtype not in _DTYPES or x.layout != torch.strided or not x.is_contiguous():
         raise ValueError(f"{name} must be contiguous FP32/FP16/BF16 without unresolved view bits")

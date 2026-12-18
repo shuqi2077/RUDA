@@ -44,10 +44,11 @@ def selected_router_weights(logits: torch.Tensor, indices: torch.Tensor, *,
     weights. This is not an auxiliary/load-balancing loss or a model router.
     """
     options = _options(scoring, renormalize, scale)
+    from .device_api import is_valid_ruda_tensor_device
     for t, name in ((logits, "logits"), (indices, "indices")):
         if not isinstance(t, torch.Tensor):
             raise TypeError(f"{name} must be a Tensor")
-        if t.device.type != "ruda" or t.device.index not in (None, 0):
+        if not is_valid_ruda_tensor_device(t.device, _C):
             raise ValueError(f"{name} requires native ruda:0 storage")
         if not t.is_contiguous() or t.is_conj() or t.is_neg():
             raise ValueError(f"{name} must be contiguous and resolved")

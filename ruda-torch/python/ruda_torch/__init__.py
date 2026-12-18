@@ -50,6 +50,14 @@ _C.initialize([ctypes.cast(getattr(_native, "ruda_torch_" + name), ctypes.c_void
                for name in ("alloc", "free", "error", "execute", "transfer", "sync", "fill", "spatial", "addmm", "layer_norm", "rms_norm", "stream", "paged")])
 torch.utils.rename_privateuse1_backend("ruda")
 
+_device_runtime_available = False
+if hasattr(_native, "ruda_torch_device_runtime_api_version") and hasattr(_C, "initialize_device_runtime"):
+    _native.ruda_torch_device_runtime_api_version.restype = ctypes.c_uint32
+    if _native.ruda_torch_device_runtime_api_version() != 1 or getattr(_C, "device_runtime_api_version", 0) != 1:
+        raise RuntimeError("RUDA device runtime API mismatch; rebuild Rust and C++ extensions")
+    _C.initialize_device_runtime(ctypes.cast(_native.ruda_torch_device_runtime, ctypes.c_void_p).value)
+    _device_runtime_available = True
+
 _matmul_precision_available = False
 if hasattr(_native, 'ruda_torch_matmul_precision_api_version') and hasattr(_C, 'initialize_matmul_precision'):
     _native.ruda_torch_matmul_precision_api_version.restype = ctypes.c_uint32
@@ -126,6 +134,7 @@ from .device_api import (
     get_device_properties_for as _get_device_properties_for,
     mem_get_info_for as _mem_get_info_for,
     normalize_device_index as _normalize_device_index_impl,
+    physical_cuda_ordinal_for as _physical_cuda_ordinal_for,
     query_device_count as _query_device_count,
     reset_peak_stats as _reset_peak_stats,
     set_current_device as _set_current_device,
@@ -151,11 +160,11 @@ def device_count():
 
 
 def _normalize_device_index(device=None, *, allow_none=True):
-    return _normalize_device_index_impl(device, allow_none=allow_none, count=device_count())
+    return _normalize_device_index_impl(device, allow_none=allow_none, count=device_count(), c_ext=_C)
 
 
 def current_device():
-    return _get_current_device(count=device_count())
+    return _get_current_device(count=device_count(), c_ext=_C)
 
 
 def set_device(device):
@@ -164,6 +173,24 @@ def set_device(device):
 
 def exchange_device(device):
     return _exchange_current_device(device, count=device_count(), c_ext=_C)
+
+
+def _physical_cuda_ordinal(device=None):
+    idx = _normalize_device_index(device)
+    if hasattr(_C, "physical_cuda_ordinal") and _device_runtime_available:
+        return _physical_cuda_ordinal_for(idx, c_ext=_C)
+    if idx == 0 and hasattr(_native, "ruda_torch_cuda_device_index"):
+        _native.ruda_torch_cuda_device_index.argtypes = []
+        _native.ruda_torch_cuda_device_index.restype = ctypes.c_uint32
+        return int(_native.ruda_torch_cuda_device_index())
+    return idx
+
+
+def is_async_dispatch_enabled():
+    if hasattr(_C, "is_async_dispatch_enabled") and _device_runtime_available:
+        return bool(_C.is_async_dispatch_enabled())
+    flag = os.environ.get("RUDA_TORCH_ASYNC", "").strip().lower()
+    return flag not in ("0", "false", "no", "off")
 
 
 def _is_in_bad_fork():
@@ -187,7 +214,7 @@ def is_fp8_supported(device=None):
 
 def get_device_properties(device=None):
     idx = _normalize_device_index(device)
-    return _get_device_properties_for(idx)
+    return _get_device_properties_for(idx, physical_index=_physical_cuda_ordinal(idx))
 
 
 def get_device_name(device=None):
@@ -201,35 +228,39 @@ def get_device_capability(device=None):
 
 def mem_get_info(device=None):
     idx = _normalize_device_index(device)
-    return _mem_get_info_for(idx)
+    return _mem_get_info_for(idx, physical_index=_physical_cuda_ordinal(idx))
 
 
 def synchronize(device=None):
-    _normalize_device_index(device)
-    _C.synchronize()
-
-
-def empty_cache():
-    if hasattr(_C, "empty_cache"):
-        _C.empty_cache()
+    idx = _normalize_device_index(device)
+    if hasattr(_C, "synchronize_device") and _device_runtime_available:
+        _C.synchronize_device(idx)
     else:
         _C.synchronize()
 
 
+def empty_cache():
+    if hasattr(_C, "empty_cache"):
+        return _C.empty_cache()
+    _C.synchronize()
+    return 0
+
+
 if hasattr(_C, "default_generator"):
     def manual_seed_all(seed):
-        _C.default_generator().manual_seed(seed)
+        for idx in range(device_count()):
+            _C.default_generator(idx).manual_seed(seed)
 
     def manual_seed(seed):
         manual_seed_all(seed)
 
     def get_rng_state(device=0):
-        _normalize_device_index(device)
-        return _C.default_generator().get_state()
+        idx = _normalize_device_index(device)
+        return _C.default_generator(idx).get_state()
 
     def set_rng_state(state, device=0):
-        _normalize_device_index(device)
-        _C.default_generator().set_state(state)
+        idx = _normalize_device_index(device)
+        _C.default_generator(idx).set_state(state)
 
 torch._register_device_module("ruda", sys.modules[__name__])
 torch.utils.generate_methods_for_privateuse1_backend()
@@ -248,21 +279,29 @@ if hasattr(_native,'ruda_torch_random_api_version') and hasattr(_C,'initialize_r
         raise RuntimeError('RUDA random API mismatch; rebuild Rust and C++ extensions')
     _C.initialize_random(ctypes.cast(_native.ruda_torch_random_fill,ctypes.c_void_p).value)
     _random_available = True
-from .random import Generator, default_generator, uniform_, normal_, bernoulli_
+from .random import (
+    Generator,
+    default_generator,
+    get_default_generator as _get_default_generator,
+    seed_all_default_generators as _seed_all_default_generators,
+    uniform_,
+    normal_,
+    bernoulli_,
+)
 
 def manual_seed_all(seed):
-    default_generator.manual_seed(seed)
+    return _seed_all_default_generators(seed, count=device_count())
 
 def manual_seed(seed):
-    return default_generator.manual_seed(seed)
+    return _seed_all_default_generators(seed, count=device_count())
 
 def get_rng_state(device=None):
-    _normalize_device_index(device)
-    return default_generator.get_state()
+    idx = _normalize_device_index(device)
+    return _get_default_generator(idx).get_state()
 
 def set_rng_state(state, device=None):
-    _normalize_device_index(device)
-    default_generator.set_state(state)
+    idx = _normalize_device_index(device)
+    _get_default_generator(idx).set_state(state)
 
 def get_rng_state_all():
     return [get_rng_state(idx) for idx in range(device_count())]
@@ -303,8 +342,8 @@ def execution_stats():
 
 
 def memory_stats(device=None):
-    _normalize_device_index(device)
-    return _compute_memory_stats(execution_stats)
+    idx = _normalize_device_index(device)
+    return _compute_memory_stats(execution_stats, c_ext=_C, device=idx)
 
 
 def memory_allocated(device=None):
@@ -324,8 +363,8 @@ def max_memory_reserved(device=None):
 
 
 def reset_peak_memory_stats(device=None):
-    _normalize_device_index(device)
-    _reset_peak_stats(_C)
+    idx = None if device is None else _normalize_device_index(device)
+    _reset_peak_stats(_C, device=idx)
 
 _spatial_accumulate_available = False
 if hasattr(_native,'ruda_torch_spatial_accumulate_api_version'):

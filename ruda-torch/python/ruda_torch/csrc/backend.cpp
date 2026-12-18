@@ -247,13 +247,79 @@ bool paged_backward_selected_ready = false;
 uint32_t paged_backward_api = 0;
 using Scientific = int (*)(uint32_t,const Descriptor*,size_t,const int64_t*,size_t,const double*,size_t);
 Scientific scientific_native = nullptr;
+using DeviceRuntime = int (*)(uint32_t, uint32_t, uint64_t, uint64_t*);
+DeviceRuntime device_runtime_native = nullptr;
+std::atomic<c10::DeviceIndex> cached_device_count{1};
+thread_local c10::DeviceIndex fallback_current_device = 0;
+thread_local int active_argument_depth = 0;
+thread_local c10::DeviceIndex active_argument_device = 0;
+thread_local c10::DeviceIndex saved_argument_device = 0;
 
 void check(int code) { TORCH_CHECK(code == 0, error_native ? error_native() : "RUDA bridge is not initialized"); }
 void synchronize() { TORCH_CHECK(sync_native, "RUDA bridge is not initialized"); check(sync_native()); }
-void validate(c10::Device device) {
-  TORCH_CHECK(device.type() == c10::DeviceType::PrivateUse1 && device.index() <= 0,
-              "RUDA currently exposes only ruda:0");
+uint64_t device_runtime_call(uint32_t op, uint32_t device = 0, uint64_t arg = 0) {
+  TORCH_CHECK(device_runtime_native, "RUDA device runtime API 1 is not initialized");
+  uint64_t out = 0;
+  check(device_runtime_native(op, device, arg, &out));
+  return out;
 }
+c10::DeviceIndex runtime_device_count() noexcept {
+  return cached_device_count.load(std::memory_order_relaxed);
+}
+c10::DeviceIndex runtime_current_device() noexcept {
+  if (!device_runtime_native) return fallback_current_device;
+  uint64_t out = 0;
+  if (device_runtime_native(1, 0, 0, &out) != 0) return 0;
+  return static_cast<c10::DeviceIndex>(out);
+}
+void validate(c10::Device device) {
+  const auto count = runtime_device_count();
+  if (count <= 1) {
+    TORCH_CHECK(device.type() == c10::DeviceType::PrivateUse1 && device.index() <= 0,
+                "RUDA currently exposes only ruda:0");
+  } else {
+    TORCH_CHECK(device.type() == c10::DeviceType::PrivateUse1 &&
+                    device.index() >= -1 && device.index() < count,
+                "RUDA invalid device ", device, "; visible devices are ruda:0..", int(count - 1));
+  }
+}
+c10::DeviceIndex resolve_device_index(c10::Device device) {
+  validate(device);
+  return device.has_index() ? device.index() : runtime_current_device();
+}
+c10::DeviceIndex runtime_exchange_device(c10::DeviceIndex index) {
+  validate(c10::Device(c10::DeviceType::PrivateUse1, index));
+  const auto resolved = index < 0 ? runtime_current_device() : index;
+  if (!device_runtime_native) {
+    const auto prev = fallback_current_device;
+    fallback_current_device = resolved;
+    return prev;
+  }
+  return static_cast<c10::DeviceIndex>(
+      device_runtime_call(2, static_cast<uint32_t>(resolved), 0));
+}
+void runtime_unchecked_set_device(c10::DeviceIndex index) noexcept {
+  if (index < 0 || index >= runtime_device_count()) return;
+  if (!device_runtime_native) {
+    fallback_current_device = index;
+    return;
+  }
+  uint64_t ignored = 0;
+  device_runtime_native(2, static_cast<uint32_t>(index), 0, &ignored);
+}
+struct ScopedDeviceIndex {
+  c10::DeviceIndex previous;
+  bool changed;
+  explicit ScopedDeviceIndex(c10::DeviceIndex target)
+      : previous(runtime_current_device()), changed(target != previous) {
+    if (changed) runtime_exchange_device(target);
+  }
+  ~ScopedDeviceIndex() {
+    if (changed) runtime_unchecked_set_device(previous);
+  }
+  ScopedDeviceIndex(const ScopedDeviceIndex&) = delete;
+  ScopedDeviceIndex& operator=(const ScopedDeviceIndex&) = delete;
+};
 bool fp8_storage_available=false;
 bool mxfp8_storage_available=false;
 bool fp4_storage_available=false;
@@ -292,11 +358,12 @@ class Allocator final : public c10::Allocator {
  public:
   c10::DataPtr allocate(size_t bytes) override {
     TORCH_CHECK(allocate_native, "RUDA bridge is not initialized");
+    const auto dev_idx = runtime_current_device();
     void* handle = nullptr;
     uint64_t ptr = 0;
     check(allocate_native(bytes, &handle, &ptr));
     return c10::DataPtr(reinterpret_cast<void*>(ptr), handle, release,
-                       c10::Device(c10::DeviceType::PrivateUse1, 0));
+                       c10::Device(c10::DeviceType::PrivateUse1, dev_idx));
   }
   void copy_data(void*, const void*, size_t) const override {
     TORCH_CHECK(false, "RUDA raw storage copy is not implemented; use Tensor.copy_");
@@ -312,55 +379,108 @@ uint64_t stream_command(uint32_t op, uint64_t stream=0, uint64_t object=0, uint3
   TORCH_CHECK(stream_native, "RUDA ABI 8 stream bridge is not initialized");
   uint64_t result=0;check(stream_native(op,stream,object,flags,&result));return result;
 }
-c10::Stream make_stream(uint64_t id) {
-  return c10::Stream(c10::Stream::UNSAFE,c10::Device(c10::DeviceType::PrivateUse1,0),id);
+c10::Stream make_stream(uint64_t id, c10::DeviceIndex index = -1) {
+  const auto resolved = index < 0 ? runtime_current_device() : index;
+  return c10::Stream(c10::Stream::UNSAFE,c10::Device(c10::DeviceType::PrivateUse1,resolved),id);
 }
-void check_stream(const c10::Stream& stream) { validate(stream.device()); }
+c10::DeviceIndex check_stream(const c10::Stream& stream) { return resolve_device_index(stream.device()); }
 class Guard final : public c10::impl::DeviceGuardImplInterface {
  public:
   c10::DeviceType type() const override { return c10::DeviceType::PrivateUse1; }
-  c10::Device getDevice() const override { return c10::Device(type(),0); }
-  void setDevice(c10::Device device) const override {validate(device);}
-  c10::Device exchangeDevice(c10::Device device) const override {validate(device);return getDevice();}
-  void uncheckedSetDevice(c10::Device) const noexcept override {}
-  c10::Stream getStream(c10::Device device) const override {validate(device);return make_stream(stream_command(0));}
-  c10::Stream getDefaultStream(c10::Device device) const override {validate(device);return make_stream(0);}
+  c10::Device getDevice() const override { return c10::Device(type(),runtime_current_device()); }
+  void setDevice(c10::Device device) const override { runtime_exchange_device(resolve_device_index(device)); }
+  c10::Device exchangeDevice(c10::Device device) const override {
+    const auto prev = runtime_exchange_device(resolve_device_index(device));
+    return c10::Device(type(), prev);
+  }
+  void uncheckedSetDevice(c10::Device device) const noexcept override {
+    const auto idx = device.has_index() ? device.index() : c10::DeviceIndex(0);
+    runtime_unchecked_set_device(idx);
+  }
+  c10::Stream getStream(c10::Device device) const override {
+    const auto idx = resolve_device_index(device);
+    ScopedDeviceIndex scope(idx);
+    return make_stream(stream_command(0), idx);
+  }
+  c10::Stream getDefaultStream(c10::Device device) const override {
+    const auto idx = resolve_device_index(device);
+    return make_stream(0, idx);
+  }
   c10::Stream getNewStream(c10::Device device,int priority=0) const override {
-    validate(device);
+    const auto idx = resolve_device_index(device);
+    ScopedDeviceIndex scope(idx);
     // Native ABI 10 previously ignored op 1 flags. The additive query must
     // succeed before any nonzero priority request reaches that old command.
     if(priority!=0)stream_command(15);
-    return make_stream(stream_command(1,0,0,static_cast<uint32_t>(priority)));
+    return make_stream(stream_command(1,0,0,static_cast<uint32_t>(priority)), idx);
   }
   c10::Stream getStreamFromGlobalPool(c10::Device device,bool high=false) const override {
     return getNewStream(device,high ? -1 : 0);
   }
-  c10::Stream exchangeStream(c10::Stream value) const override {check_stream(value);return make_stream(stream_command(2,value.id()));}
-  c10::DeviceIndex deviceCount() const noexcept override {return 1;}
-  bool queryStream(const c10::Stream& value) const override {check_stream(value);return stream_command(3,value.id())!=0;}
-  void synchronizeStream(const c10::Stream& value) const override {check_stream(value);stream_command(4,value.id());}
-  void synchronizeDevice(c10::DeviceIndex index) const override {validate(c10::Device(type(),index));stream_command(11);}
+  c10::Stream exchangeStream(c10::Stream value) const override {
+    const auto idx = check_stream(value);
+    ScopedDeviceIndex scope(idx);
+    return make_stream(stream_command(2,value.id()), idx);
+  }
+  c10::DeviceIndex deviceCount() const noexcept override { return runtime_device_count(); }
+  bool queryStream(const c10::Stream& value) const override {
+    const auto idx = check_stream(value);
+    ScopedDeviceIndex scope(idx);
+    return stream_command(3,value.id())!=0;
+  }
+  void synchronizeStream(const c10::Stream& value) const override {
+    const auto idx = check_stream(value);
+    ScopedDeviceIndex scope(idx);
+    stream_command(4,value.id());
+  }
+  void synchronizeDevice(c10::DeviceIndex index) const override {
+    const auto idx = resolve_device_index(c10::Device(type(),index));
+    ScopedDeviceIndex scope(idx);
+    stream_command(11);
+  }
   void record(void** event,const c10::Stream& stream,c10::DeviceIndex index,c10::EventFlag flag) const override {
-    validate(c10::Device(type(),index));check_stream(stream);
+    validate(c10::Device(type(),index));
+    const auto idx = check_stream(stream);
+    TORCH_CHECK(index < 0 || index == idx, "event device index does not match stream device");
     TORCH_CHECK(flag!=c10::EventFlag::INVALID,"invalid event flag");
+    ScopedDeviceIndex scope(idx);
     *event=reinterpret_cast<void*>(stream_command(5,stream.id(),reinterpret_cast<uintptr_t>(*event),flag==c10::EventFlag::BACKEND_DEFAULT));
   }
-  void block(void* event,const c10::Stream& stream) const override {check_stream(stream);stream_command(6,stream.id(),reinterpret_cast<uintptr_t>(event));}
+  void block(void* event,const c10::Stream& stream) const override {
+    const auto idx = check_stream(stream);
+    ScopedDeviceIndex scope(idx);
+    stream_command(6,stream.id(),reinterpret_cast<uintptr_t>(event));
+  }
   bool queryEvent(void* event) const override {return stream_command(7,0,reinterpret_cast<uintptr_t>(event))!=0;}
   void synchronizeEvent(void* event) const override {stream_command(8,0,reinterpret_cast<uintptr_t>(event));}
-  void destroyEvent(void* event,c10::DeviceIndex) const noexcept override {
+  void destroyEvent(void* event,c10::DeviceIndex index) const noexcept override {
     if (!event || !stream_native) return;
+    if (index >= 0 && index < runtime_device_count()) {
+      const auto prev = runtime_current_device();
+      if (index != prev) runtime_unchecked_set_device(index);
+      uint64_t ignored=0;
+      if(stream_native(9,0,reinterpret_cast<uintptr_t>(event),0,&ignored))
+        std::fprintf(stderr,"RUDA event destruction: %s\n",error_native());
+      if (index != prev) runtime_unchecked_set_device(prev);
+      return;
+    }
     uint64_t ignored=0;
     if(stream_native(9,0,reinterpret_cast<uintptr_t>(event),0,&ignored))
       std::fprintf(stderr,"RUDA event destruction: %s\n",error_native());
   }
   double elapsedTime(void* a,void* b,c10::DeviceIndex index) const override {
-    validate(c10::Device(type(),index));uint32_t bits=stream_command(10,reinterpret_cast<uintptr_t>(a),reinterpret_cast<uintptr_t>(b));
+    const auto idx = resolve_device_index(c10::Device(type(),index));
+    ScopedDeviceIndex scope(idx);
+    uint32_t bits=stream_command(10,reinterpret_cast<uintptr_t>(a),reinterpret_cast<uintptr_t>(b));
     float ms;std::memcpy(&ms,&bits,sizeof(ms));return ms;
   }
   void recordDataPtrOnStream(const c10::DataPtr& ptr,const c10::Stream& stream) const override {
-    check_stream(stream);TORCH_CHECK(ptr.get_deleter()==release,"record_stream requires RUDA storage");
-    if(ptr.get_context())stream_command(12,stream.id(),reinterpret_cast<uintptr_t>(ptr.get_context()));
+    const auto idx = check_stream(stream);
+    TORCH_CHECK(ptr.get_deleter()==release,"record_stream requires RUDA storage");
+    if(ptr.get_context()) {
+      ScopedDeviceIndex scope(idx);
+      stream_command(12,stream.id(),reinterpret_cast<uintptr_t>(ptr.get_context()));
+    }
   }
 };
 C10_REGISTER_GUARD_IMPL(PrivateUse1, Guard);
@@ -368,32 +488,85 @@ C10_REGISTER_GUARD_IMPL(PrivateUse1, Guard);
 class Hooks final : public at::PrivateUse1HooksInterface {
  public:
   const at::Generator& getDefaultGenerator(c10::DeviceIndex index) const override {
-    validate(c10::Device(c10::DeviceType::PrivateUse1,index)); return default_generator();
+    const auto idx = resolve_device_index(c10::Device(c10::DeviceType::PrivateUse1,index));
+    return default_generator(idx);
   }
   void resizePrivateUse1Bytes(const c10::Storage& storage, size_t bytes) const override {
     resize_storage(storage, bytes);
   }
   bool isBuilt() const override { return true; }
   bool isAvailable() const override { return allocate_native != nullptr; }
-  bool hasPrimaryContext(c10::DeviceIndex device) const override { return device == 0 && isAvailable(); }
-  c10::DeviceIndex deviceCount() const override { return 1; }
-  void setCurrentDevice(c10::DeviceIndex device) const override { validate(c10::Device(c10::DeviceType::PrivateUse1, device)); }
-  c10::DeviceIndex getCurrentDevice() const override { return 0; }
-  c10::DeviceIndex exchangeDevice(c10::DeviceIndex device) const override { setCurrentDevice(device); return 0; }
-  c10::DeviceIndex maybeExchangeDevice(c10::DeviceIndex device) const override { return exchangeDevice(device); }
+  bool hasPrimaryContext(c10::DeviceIndex device) const override {
+    return device >= 0 && device < runtime_device_count() && isAvailable();
+  }
+  c10::DeviceIndex deviceCount() const override { return runtime_device_count(); }
+  void setCurrentDevice(c10::DeviceIndex device) const override { runtime_exchange_device(device); }
+  c10::DeviceIndex getCurrentDevice() const override { return runtime_current_device(); }
+  c10::DeviceIndex exchangeDevice(c10::DeviceIndex device) const override { return runtime_exchange_device(device); }
+  c10::DeviceIndex maybeExchangeDevice(c10::DeviceIndex device) const override {
+    if (device < 0) return runtime_current_device();
+    return runtime_exchange_device(device);
+  }
 };
 
 struct Argument {
   std::vector<size_t> shape, strides;
-  Descriptor desc;
+  Descriptor desc{};
+  bool active_slot = false;
   explicit Argument(const at::Tensor& tensor,bool physical=false) {
-    validate(tensor.device());
+    const auto dev_idx = resolve_device_index(tensor.device());
     TORCH_CHECK(physical || (!tensor.is_conj() && !tensor.is_neg()), "resolve RUDA conjugate/negative view bits before numerical dispatch");
     TORCH_CHECK(tensor.storage().data_ptr().get_deleter() == release, "tensor is not allocated by RUDA");
     for (auto d : tensor.sizes()) { TORCH_CHECK(d >= 0); shape.push_back(d); }
     for (auto d : tensor.strides()) { TORCH_CHECK(d >= 0); strides.push_back(d); }
+    const auto code = dtype_code(tensor.scalar_type());
+    if (active_argument_depth > 0) {
+      TORCH_CHECK(dev_idx == active_argument_device,
+                  "Expected all tensors to be on the same device, but found at least two devices, ruda:",
+                  int(active_argument_device), " and ruda:", int(dev_idx));
+    } else {
+      saved_argument_device = runtime_current_device();
+      active_argument_device = dev_idx;
+      if (dev_idx != saved_argument_device) runtime_exchange_device(dev_idx);
+    }
+    ++active_argument_depth;
+    active_slot = true;
     desc = {tensor.storage().data_ptr().get_context(), tensor.numel() ? size_t(tensor.storage_offset()) * tensor.element_size() : 0,
-            shape.size(), shape.data(), strides.data(), dtype_code(tensor.scalar_type())};
+            shape.size(), shape.data(), strides.data(), code};
+  }
+  Argument(Argument&& other) noexcept
+      : shape(std::move(other.shape)),
+        strides(std::move(other.strides)),
+        desc(other.desc),
+        active_slot(other.active_slot) {
+    desc.shape = shape.data();
+    desc.strides = strides.data();
+    other.active_slot = false;
+  }
+  Argument& operator=(Argument&& other) noexcept {
+    if (this != &other) {
+      release_slot();
+      shape = std::move(other.shape);
+      strides = std::move(other.strides);
+      desc = other.desc;
+      desc.shape = shape.data();
+      desc.strides = strides.data();
+      active_slot = other.active_slot;
+      other.active_slot = false;
+    }
+    return *this;
+  }
+  Argument(const Argument&) = delete;
+  Argument& operator=(const Argument&) = delete;
+  ~Argument() { release_slot(); }
+ private:
+  void release_slot() noexcept {
+    if (active_slot) {
+      active_slot = false;
+      if (--active_argument_depth == 0 && active_argument_device != saved_argument_device) {
+        runtime_unchecked_set_device(saved_argument_device);
+      }
+    }
   }
 };
 
@@ -552,7 +725,8 @@ class PagedPlanBridge {
 at::Tensor empty(c10::IntArrayRef size, std::optional<c10::ScalarType> dtype,
   std::optional<c10::Layout> layout, std::optional<c10::Device> device,
   std::optional<bool> pin, std::optional<c10::MemoryFormat> format) {
-  validate(c10::device_or_default(device));
+  const auto idx = resolve_device_index(c10::device_or_default(device));
+  ScopedDeviceIndex scope(idx);
   dtype_code(c10::dtype_or_default(dtype));
   TORCH_CHECK(c10::layout_or_default(layout) == c10::Layout::Strided && !c10::pinned_memory_or_default(pin));
   return at::detail::empty_generic(size, &allocator, c10::DispatchKeySet(c10::DispatchKey::PrivateUse1), c10::dtype_or_default(dtype), format);
@@ -560,7 +734,8 @@ at::Tensor empty(c10::IntArrayRef size, std::optional<c10::ScalarType> dtype,
 at::Tensor empty_strided(c10::IntArrayRef size, c10::IntArrayRef stride,
   std::optional<c10::ScalarType> dtype, std::optional<c10::Layout> layout,
   std::optional<c10::Device> device, std::optional<bool> pin) {
-  validate(c10::device_or_default(device));
+  const auto idx = resolve_device_index(c10::device_or_default(device));
+  ScopedDeviceIndex scope(idx);
   dtype_code(c10::dtype_or_default(dtype));
   TORCH_CHECK(c10::layout_or_default(layout) == c10::Layout::Strided && !c10::pinned_memory_or_default(pin));
   return at::detail::empty_strided_generic(size, stride, &allocator,
@@ -569,8 +744,8 @@ at::Tensor empty_strided(c10::IntArrayRef size, c10::IntArrayRef stride,
 at::Tensor efficient_zero(c10::SymIntArrayRef size, std::optional<c10::ScalarType> dtype,
   std::optional<c10::Layout> layout, std::optional<c10::Device> device, std::optional<bool> pin) {
   auto target = c10::device_or_default(device);
-  validate(target);
-  if (!target.has_index()) target = c10::Device(c10::DeviceType::PrivateUse1, 0);
+  const auto idx = resolve_device_index(target);
+  if (!target.has_index()) target = c10::Device(c10::DeviceType::PrivateUse1, idx);
   dtype_code(c10::dtype_or_default(dtype));
   TORCH_CHECK(c10::layout_or_default(layout) == c10::Layout::Strided && !c10::pinned_memory_or_default(pin));
   at::native::ZeroTensorAllocator zero_allocator(target);
@@ -745,6 +920,12 @@ at::Tensor copy_from(const at::Tensor& source, const at::Tensor& dest, bool non_
     Argument origin(staging);
     check(transfer_native(&origin.desc, packed.data_ptr(), false));
     const_cast<at::Tensor&>(dest).copy_(packed, non_blocking);
+  } else if (source.device() != dest.device()) {
+    validate(source.device());
+    validate(dest.device());
+    auto host_staging = at::empty(dest.sizes(), dest.options().device(c10::kCPU).dtype(source.scalar_type()));
+    copy_from(input, host_staging, false);
+    copy_from(host_staging, dest, non_blocking);
   } else {
     if (source.is_same(dest)) return dest;
     execute(0, input, input, dest, 0);
@@ -941,12 +1122,72 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   #include "collective_program_bindings.inc"
   #include "float8_bindings.inc"
   m.attr("abi_version") = 10;
+  m.attr("device_runtime_api_version") = 1;
+  m.def("initialize_device_runtime", [](uintptr_t address) {
+    TORCH_CHECK(allocate_native && address && !device_runtime_native,
+                "invalid or repeated device runtime initialization");
+    device_runtime_native = reinterpret_cast<DeviceRuntime>(address);
+    const auto count = static_cast<c10::DeviceIndex>(device_runtime_call(0));
+    TORCH_CHECK(count >= 1, "RUDA device runtime must expose at least one device");
+    cached_device_count.store(count, std::memory_order_relaxed);
+  });
+  m.def("device_count", []() { return static_cast<int64_t>(runtime_device_count()); });
+  m.def("current_device", []() { return static_cast<int64_t>(runtime_current_device()); });
+  m.def("set_device", [](int64_t index) {
+    TORCH_CHECK(index >= 0 && index <= std::numeric_limits<c10::DeviceIndex>::max(), "invalid RUDA device index");
+    runtime_exchange_device(static_cast<c10::DeviceIndex>(index));
+  });
+  m.def("exchange_device", [](int64_t index) {
+    TORCH_CHECK(index >= 0 && index <= std::numeric_limits<c10::DeviceIndex>::max(), "invalid RUDA device index");
+    return static_cast<int64_t>(runtime_exchange_device(static_cast<c10::DeviceIndex>(index)));
+  });
+  m.def("physical_cuda_ordinal", [](int64_t index) {
+    const auto idx = resolve_device_index(c10::Device(c10::DeviceType::PrivateUse1, static_cast<c10::DeviceIndex>(index)));
+    if (!device_runtime_native) return static_cast<int64_t>(idx);
+    return static_cast<int64_t>(device_runtime_call(3, static_cast<uint32_t>(idx)));
+  });
+  m.def("synchronize_device", [](int64_t index) {
+    const auto idx = resolve_device_index(c10::Device(c10::DeviceType::PrivateUse1, static_cast<c10::DeviceIndex>(index)));
+    if (device_runtime_native) {
+      pybind11::gil_scoped_release release_gil;
+      device_runtime_call(4, static_cast<uint32_t>(idx));
+    } else {
+      pybind11::gil_scoped_release release_gil;
+      synchronize();
+    }
+  });
+  m.def("empty_cache", []() {
+    if (device_runtime_native) {
+      pybind11::gil_scoped_release release_gil;
+      return device_runtime_call(5, std::numeric_limits<uint32_t>::max());
+    }
+    pybind11::gil_scoped_release release_gil;
+    synchronize();
+    return uint64_t(0);
+  });
+  m.def("reset_peak_memory_stats", [](int64_t index) {
+    const auto idx = resolve_device_index(c10::Device(c10::DeviceType::PrivateUse1, static_cast<c10::DeviceIndex>(index)));
+    if (device_runtime_native) device_runtime_call(6, static_cast<uint32_t>(idx));
+  }, pybind11::arg("device") = -1);
+  m.def("memory_stat", [](int64_t index, uint64_t kind) {
+    const auto idx = resolve_device_index(c10::Device(c10::DeviceType::PrivateUse1, static_cast<c10::DeviceIndex>(index)));
+    if (!device_runtime_native) return uint64_t(0);
+    return device_runtime_call(7, static_cast<uint32_t>(idx), kind);
+  });
+  m.def("is_async_dispatch_enabled", []() {
+    if (!device_runtime_native) return false;
+    return device_runtime_call(8) != 0;
+  });
   m.def("_cuda_alias", [](const at::Tensor& tensor, int64_t device_index) {
-    validate(tensor.device());
+    const auto idx = resolve_device_index(tensor.device());
     TORCH_CHECK(tensor.layout() == c10::Layout::Strided && tensor.is_contiguous(), "NCCL alias requires contiguous RUDA storage");
     TORCH_CHECK(!tensor.is_conj() && !tensor.is_neg(), "NCCL alias cannot use unresolved views");
     TORCH_CHECK(tensor.storage().data_ptr().get_deleter() == release, "NCCL alias requires RUDA allocation ownership");
     TORCH_CHECK(device_index >= 0 && device_index <= std::numeric_limits<c10::DeviceIndex>::max(), "invalid CUDA ordinal");
+    if (stream_native) {
+      ScopedDeviceIndex scope(idx);
+      stream_command(4, stream_command(0));
+    }
     // Alias, not a transfer: keep RUDA storage alive until NCCL has completed.
     return at::from_blob(tensor.data_ptr(), tensor.sizes(), tensor.strides(),
       [owner=tensor](void*) {}, tensor.options().device(c10::Device(c10::DeviceType::CUDA, device_index)).requires_grad(false));
@@ -1392,8 +1633,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     at::assert_no_overlap(out, index);
   });
   m.def("prepare_index_output", [](at::Tensor out, const std::vector<int64_t>& shape) {
-    validate(out.device());
+    const auto idx = resolve_device_index(out.device());
     if (at::native::resize_output_check(out, shape)) {
+      ScopedDeviceIndex scope(idx);
       auto* impl = out.unsafeGetTensorImpl();
       const auto bytes = at::detail::computeStorageNbytesContiguous(
           shape, out.element_size(), out.storage_offset());

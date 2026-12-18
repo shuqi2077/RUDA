@@ -9,6 +9,14 @@ import threading
 import torch
 import torch.distributed as dist
 
+from ._ruccl_runtime import (
+    allocate_gpu_marker,
+    create_runtime_stream,
+    record_tensor_stream_event,
+    runtime_stream_context,
+    select_default_gpu_runtime,
+    tensor_physical_cuda_ordinal,
+)
 from .ruccl_transport import RucclTransport
 
 
@@ -37,7 +45,7 @@ class RuCCLWork(dist.Work):
 
 
 class ProcessGroupRuCCL(dist.ProcessGroup):
-    def __init__(self, store, rank, world_size, timeout=timedelta(minutes=5)):
+    def __init__(self, store, rank, world_size, timeout=timedelta(minutes=5), *, device=None):
         super().__init__(rank, world_size)
         self._rank, self._world = rank, world_size
         self._group_name = ''
@@ -46,11 +54,17 @@ class ProcessGroupRuCCL(dist.ProcessGroup):
         self._store = store
         self._metadata_sequence = 0
         self._metadata_lock = threading.Lock()
-        self._device = torch.cuda.current_device()
+        self._device_type, self._logical_index, self._device = select_default_gpu_runtime(
+            device, package_name=__package__
+        )
+        self._ruda_index = self._logical_index if self._device_type == 'ruda' else None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ruccl-process-group')
         self._submit_lock = threading.Lock()
         self._p2p_executors = {}
-        self._stream = torch.cuda.Stream(device=self._device)
+        self._p2p_streams = {}
+        self._stream = create_runtime_stream(
+            self._device_type, self._logical_index, self._device, package_name=__package__
+        )
         library = ctypes.CDLL(os.environ['RUCCL_TORCH_LIBRARY'])
         library.ruccl_error.restype = ctypes.c_char_p
         from ._ruccl_ucx import UcxTransport, local_host_id
@@ -64,7 +78,8 @@ class ProcessGroupRuCCL(dist.ProcessGroup):
             raise ValueError('CUDA IPC cannot cross hosts; select RUCCL_CUDA_TRANSPORT=ucx')
         if transport == 'ucx':
             self._transport = UcxTransport(library, self._device, rank, world_size,
-                self.gather_metadata, max(1, int(timeout.total_seconds()*1000)))
+                self.gather_metadata, max(1, int(timeout.total_seconds()*1000)),
+                ruda_device=self._ruda_index)
             return
         library.ruccl_server.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
         if rank == 0:
@@ -75,7 +90,8 @@ class ProcessGroupRuCCL(dist.ProcessGroup):
         uid, port = json.loads(store.get('ruccl/rendezvous'))
         self._transport = RucclTransport(None, self._device, backend='cuda', rank=rank,
             world_size=world_size, rendezvous=(bytes.fromhex(uid), port), cuda_transport='ipc',
-            timeout_ms=max(1, int(timeout.total_seconds()*1000)))
+            timeout_ms=max(1, int(timeout.total_seconds()*1000)),
+            ruda_device=self._ruda_index)
 
     def getBackendName(self):
         return 'ruccl'
@@ -122,40 +138,52 @@ class ProcessGroupRuCCL(dist.ProcessGroup):
                 raise ValueError('each ruCCL process group owns one CUDA device')
             return tensor.detach()
         if tensor.device.type == 'ruda':
-            from ruda_torch import _C, _native
-            index = ctypes.c_uint32()
-            query = _native.ruda_torch_cuda_device_index
-            query.argtypes, query.restype = [ctypes.POINTER(ctypes.c_uint32)], ctypes.c_int32
-            if query(ctypes.byref(index)) or index.value != self._device:
+            if tensor_physical_cuda_ordinal(tensor, package_name=__package__) != self._device:
                 raise ValueError('RUDA and this process group must select the same CUDA ordinal')
-            if tensor.numel() == 0:
-                return torch.empty(tensor.shape, dtype=tensor.dtype, device=f'cuda:{self._device}')
-            return _C._cuda_alias(tensor.detach(), self._device)
+            return tensor.detach()
         raise ValueError('ruCCL DDP requires CUDA or RUDA device tensors; there is no CPU fallback')
 
-    def _submit(self, tensors, operation, executor=None):
+    def _submit(self, tensors, operation, executor=None, p2p_key=None):
         tensors = list(tensors)
         for tensor in tensors:
             if tensor.device.type not in ('cuda', 'ruda'):
                 raise ValueError('ruCCL process-group tensors must be on CUDA or RUDA')
-        ruda_event = None
-        if any(t.device.type == 'ruda' for t in tensors):
-            from ruda_torch import current_stream
-            ruda_event = current_stream().record_event()
-        event = torch.cuda.current_stream(self._device).record_event()
+        events = []
+        seen_devices = set()
+        for tensor in tensors:
+            dev_key = (tensor.device.type, tensor.device.index)
+            if dev_key not in seen_devices:
+                seen_devices.add(dev_key)
+                events.append(
+                    record_tensor_stream_event(
+                        tensor, fallback_cuda_ordinal=self._device, package_name=__package__
+                    )
+                )
+        has_cuda = any(t.device.type == 'cuda' for t in tensors)
+        run_type = 'cuda' if has_cuda else self._device_type
+        run_logical = self._device if run_type == 'cuda' else self._logical_index
+        if executor is None and run_type == self._device_type:
+            worker_stream = self._stream
+        else:
+            stream_key = (p2p_key, run_type, run_logical)
+            with self._submit_lock:
+                worker_stream = self._p2p_streams.get(stream_key)
+                if worker_stream is None:
+                    worker_stream = create_runtime_stream(
+                        run_type, run_logical, self._device, package_name=__package__
+                    )
+                    self._p2p_streams[stream_key] = worker_stream
         future = torch.futures.Future()
 
         def execute():
             try:
-                with torch.cuda.device(self._device), torch.no_grad(), torch.cuda.stream(self._stream if executor is None else torch.cuda.Stream(device=self._device)):
-                    event.synchronize()
-                    if ruda_event is not None:
-                        ruda_event.synchronize()
+                with runtime_stream_context(
+                    run_type, run_logical, self._device, worker_stream, package_name=__package__
+                ):
+                    for ev in events:
+                        ev.synchronize()
                     operation()
-                    torch.cuda.current_stream(self._device).synchronize()
-                    if ruda_event is not None:
-                        from ruda_torch import current_stream
-                        current_stream().synchronize()
+                    worker_stream.synchronize()
                 future.set_result(tensors)
             except Exception as error:
                 future.set_exception(error)
@@ -312,7 +340,7 @@ class ProcessGroupRuCCL(dist.ProcessGroup):
             self._transport.p2p(self._alias(tensor), peer, tag, receive=receive)
             if receive and tensor.device.type == 'ruda':
                 torch.autograd.graph.increment_version(tensor)
-        work = self._submit(tensors, run, executor)
+        work = self._submit(tensors, run, executor, p2p_key=key)
         return work
 
     def send(self, tensors, dst_rank, tag=0):
@@ -336,7 +364,13 @@ class ProcessGroupRuCCL(dist.ProcessGroup):
 
     def barrier(self, opts=dist.BarrierOptions()):
         def run():
-            empty = torch.empty(0, device=f'cuda:{self._device}')
+            empty = allocate_gpu_marker(
+                self._device,
+                numel=0,
+                dtype=torch.float32,
+                ruda_index=self._ruda_index,
+                package_name=__package__,
+            )
             self._transport.collective(empty, 0)
         return self._submit([], run)
 

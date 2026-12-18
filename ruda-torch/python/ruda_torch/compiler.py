@@ -130,8 +130,16 @@ class _State:
             raise RuntimeError('failed to release one or more native graph regions') from errors[0]
 
 
+def _ruda_device_count() -> int:
+    import sys
+    from .device_api import query_device_count
+    pkg = sys.modules.get(__package__ or '')
+    return query_device_count(getattr(pkg, '_C', None) if pkg is not None else None)
+
+
 def _check_tensors(values, device_type, label, *, host_metadata=False, allowed_host=()):
     flat, _ = tree_flatten(values)
+    ruda_count = _ruda_device_count() if device_type == 'ruda' else 1
     for value in flat:
         if (isinstance(value,torch.Tensor) and device_type=='ruda' and value.device.type=='cpu'
                 and value.dtype in (torch.int32,torch.int64) and value.ndim==1
@@ -140,8 +148,11 @@ def _check_tensors(values, device_type, label, *, host_metadata=False, allowed_h
         if isinstance(value, torch.Tensor) and value.device.type != device_type:
             raise ValueError(f'{label}: tensor on {value.device}; expected {device_type}. '
                              'Move model and inputs explicitly; no CPU/device fallback is installed.')
-        if isinstance(value, torch.Tensor) and device_type == 'ruda' and value.device.index not in (None, 0):
-            raise ValueError(f'{label}: only ruda:0 is exposed by this runtime')
+        if isinstance(value, torch.Tensor) and device_type == 'ruda' and value.device.index is not None:
+            if not (0 <= int(value.device.index) < ruda_count):
+                if ruda_count <= 1:
+                    raise ValueError(f'{label}: only ruda:0 is exposed by this runtime')
+                raise ValueError(f'{label}: ruda:{value.device.index} out of range 0..{ruda_count - 1}')
 
 
 def _check_module(model, device_type, *, allowed_host=()):

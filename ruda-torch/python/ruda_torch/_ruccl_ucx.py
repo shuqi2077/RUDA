@@ -8,6 +8,12 @@ import time
 
 import torch
 
+from ._ruccl_runtime import (
+    allocate_gpu_marker,
+    is_valid_rank_gpu_tensor,
+    synchronize_tensor_stream,
+)
+
 
 def local_host_id():
     if 'RUCCL_HOST_ID' in os.environ:
@@ -22,7 +28,7 @@ class _Transfer(ctypes.Structure):
 
 
 class UcxTransport:
-    def __init__(self, library, device, rank, world_size, gather_metadata, timeout_ms):
+    def __init__(self, library, device, rank, world_size, gather_metadata, timeout_ms, *, ruda_device=None):
         if not 1 <= world_size <= 65535 or not 0 <= rank < world_size:
             raise ValueError('UCX ruCCL needs 1..65535 ranks')
         if not hasattr(library, 'ruccl_ucx_api_version') or library.ruccl_ucx_api_version() != 1:
@@ -42,7 +48,10 @@ class UcxTransport:
         self._sequence = 0
         self._calls = self._bytes = self._reductions = 0
         self._seconds = 0.
-        self._marker = torch.empty(1, dtype=torch.uint8, device=f'cuda:{device}')
+        self._ruda_device = ruda_device
+        self._marker = allocate_gpu_marker(
+            device, ruda_index=ruda_device, package_name=__package__
+        )
         self.transports = os.environ.get('RUCCL_UCX_TLS', 'rc,cuda_ipc')
         # No automatic TCP/host-staging transport is configured here.
         error, address = None, None
@@ -82,7 +91,7 @@ class UcxTransport:
             raise RuntimeError(self.library.ruccl_error().decode('utf-8', errors='replace'))
 
     def _tensor(self, tensor):
-        if tensor.device.type != 'cuda' or tensor.device.index != self.device or not tensor.is_contiguous():
+        if not is_valid_rank_gpu_tensor(tensor, self.device, package_name=__package__):
             raise ValueError('UCX payloads must be contiguous tensors on the rank CUDA device')
         if tensor.is_conj() or tensor.is_neg():
             raise ValueError('UCX payloads cannot contain unresolved view bits')
@@ -170,7 +179,7 @@ class UcxTransport:
             work = work.reshape(-1)
             destination = tensor if output is None else output
             target = torch.empty_like(output, dtype=work.dtype) if output is not None and promote else output
-            torch.cuda.current_stream(self.device).synchronize()
+            synchronize_tensor_stream(tensor, fallback_cuda_ordinal=self.device, package_name=__package__)
             if operation in (0, 1, 2, 5):
                 quotient, remainder = divmod(work.numel(), self.world_size)
                 sizes = [quotient + int(r < remainder) for r in range(self.world_size)]
@@ -183,7 +192,7 @@ class UcxTransport:
             elif operation == 4:
                 chunks = list(target.reshape(-1).split([work.numel()] * self.world_size))
                 chunks[self.rank].copy_(work)
-                torch.cuda.current_stream(self.device).synchronize()
+                synchronize_tensor_stream(target, fallback_cuda_ordinal=self.device, package_name=__package__)
                 self._gather_ring(chunks)
             else:
                 sequence, step, mask = self._next(), 0, 1
@@ -200,7 +209,7 @@ class UcxTransport:
             source = work.reshape(tensor.shape) if target is None else target
             if source.data_ptr() != destination.data_ptr():
                 destination.copy_(source)
-            torch.cuda.current_stream(self.device).synchronize()
+            synchronize_tensor_stream(destination, fallback_cuda_ordinal=self.device, package_name=__package__)
             torch.autograd.graph.increment_version(destination)
             with self._stats_lock:
                 self._calls += 1
@@ -222,7 +231,7 @@ class UcxTransport:
             source = list(tensor.reshape(-1).split(list(sends)))
             target = list(output.reshape(-1).split(list(receives)))
             target[self.rank].copy_(source[self.rank])
-            torch.cuda.current_stream(self.device).synchronize()
+            synchronize_tensor_stream(output, fallback_cuda_ordinal=self.device, package_name=__package__)
             sequence, entries = self._next(), []
             for peer in range(self.world_size):
                 if peer != self.rank:
@@ -240,7 +249,7 @@ class UcxTransport:
             raise ValueError('invalid UCX point-to-point peer/tag')
         sender, receiver = (peer, self.rank) if receive else (self.rank, peer)
         message = (1 << 63) | (tag << 32) | (sender << 16) | receiver
-        torch.cuda.current_stream(self.device).synchronize()
+        synchronize_tensor_stream(tensor, fallback_cuda_ordinal=self.device, package_name=__package__)
         self._exchange([(peer, receive, message, tensor)])
         if receive:
             torch.autograd.graph.increment_version(tensor)

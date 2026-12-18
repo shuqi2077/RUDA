@@ -35,14 +35,18 @@ at::Tensor quantized_empty(at::IntArrayRef size, std::optional<c10::ScalarType> 
     std::optional<c10::Layout> layout, std::optional<c10::Device> device,
     std::optional<bool> pin, std::optional<c10::MemoryFormat> format) {
   quantized_device_options(dtype, layout, device, pin);
-  return at::native::empty_unknown_quantized(size, dtype, layout, device, pin, format);
+  const auto idx = resolve_device_index(c10::device_or_default(device));
+  ScopedDeviceIndex scope(idx);
+  return at::native::empty_unknown_quantized(size, dtype, layout, c10::Device(c10::DeviceType::PrivateUse1, idx), pin, format);
 }
 
 at::Tensor quantized_empty_affine(at::IntArrayRef size, std::optional<c10::ScalarType> dtype,
     std::optional<c10::Layout> layout, std::optional<c10::Device> device,
     std::optional<bool> pin, double scale, int64_t zero, std::optional<c10::MemoryFormat> format) {
   quantized_device_options(dtype, layout, device, pin);
-  return at::native::empty_affine_quantized(size, dtype, layout, device, pin, scale, zero, format);
+  const auto idx = resolve_device_index(c10::device_or_default(device));
+  ScopedDeviceIndex scope(idx);
+  return at::native::empty_affine_quantized(size, dtype, layout, c10::Device(c10::DeviceType::PrivateUse1, idx), pin, scale, zero, format);
 }
 
 at::Tensor quantized_empty_channel(at::IntArrayRef size, const at::Tensor& scales,
@@ -50,7 +54,9 @@ at::Tensor quantized_empty_channel(at::IntArrayRef size, const at::Tensor& scale
     std::optional<c10::Layout> layout, std::optional<c10::Device> device,
     std::optional<bool> pin, std::optional<c10::MemoryFormat> format) {
   quantized_device_options(dtype, layout, device, pin);
-  return at::native::empty_per_channel_affine_quantized(size, scales, zeros, axis, dtype, layout, device, pin, format);
+  const auto idx = resolve_device_index(c10::device_or_default(device));
+  ScopedDeviceIndex scope(idx);
+  return at::native::empty_per_channel_affine_quantized(size, scales, zeros, axis, dtype, layout, c10::Device(c10::DeviceType::PrivateUse1, idx), pin, format);
 }
 
 void quantized_affine_scalar(const at::Tensor& real, const at::Tensor& quantized,

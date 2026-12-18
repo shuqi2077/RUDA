@@ -1,5 +1,6 @@
 void resize_storage(const c10::Storage& storage, size_t bytes) {
-  validate(storage.device());
+  const auto idx = resolve_device_index(storage.device());
+  ScopedDeviceIndex scope(idx);
   TORCH_CHECK(storage.resizable() && storage.allocator()==&allocator,
               "Trying to resize storage that is not resizable by RUDA");
   TORCH_CHECK(storage.data_ptr().get_deleter()==release, "storage is not allocated by RUDA");

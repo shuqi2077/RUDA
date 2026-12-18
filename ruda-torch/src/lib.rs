@@ -220,6 +220,12 @@ static WARP_REDUCTION_CALLS: AtomicU64 = AtomicU64::new(0);
 pub struct Allocation {
     handle: Handle,
     bytes: usize,
+    device: usize,
+    stream: u64,
+    cross_stream: std::sync::atomic::AtomicBool,
+    cached_block: Option<allocation::CachedBlock>,
+    direct_reserved_bytes: usize,
+    _slab_lease: Option<std::sync::Arc<allocation::SlabReservation>>,
     _pin: Option<ruda::runtime::memory_management::MemoryResourcePin>,
 }
 
@@ -285,23 +291,86 @@ impl View {
     }
 }
 
-fn cuda_device() -> CudaDevice {
-    static INDEX: OnceLock<usize> = OnceLock::new();
-    CudaDevice { index: *INDEX.get_or_init(|| match std::env::var("RUDA_TORCH_CUDA_DEVICE") {
-        Ok(value) => value.parse::<usize>().expect("RUDA_TORCH_CUDA_DEVICE must be a nonnegative CUDA ordinal"),
-        Err(std::env::VarError::NotPresent) => 0,
+fn visible_cuda_ordinals() -> &'static [usize] {
+    static ORDINALS: OnceLock<Vec<usize>> = OnceLock::new();
+    ORDINALS.get_or_init(|| match std::env::var("RUDA_TORCH_CUDA_DEVICE") {
+        Ok(value) => value
+            .split(',')
+            .filter(|part| !part.trim().is_empty())
+            .map(|part| {
+                part.trim()
+                    .parse::<usize>()
+                    .expect("RUDA_TORCH_CUDA_DEVICE must be nonnegative CUDA ordinal(s)")
+            })
+            .collect(),
+        Err(std::env::VarError::NotPresent) => {
+            let discovered: Vec<usize> = CudaDevice::enumerate().into_iter().map(|d| d.index).collect();
+            if discovered.is_empty() { vec![0] } else { discovered }
+        }
         Err(_) => panic!("RUDA_TORCH_CUDA_DEVICE must be valid Unicode"),
-    }) }
+    })
 }
+
+fn device_count() -> usize {
+    visible_cuda_ordinals().len().max(1)
+}
+
+thread_local! {
+    static CURRENT_DEVICE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CLIENTS: RefCell<Vec<Option<ComputeClient<CudaRuntime>>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn current_device_ordinal() -> usize {
+    let idx = CURRENT_DEVICE.get();
+    if idx < device_count() { idx } else { 0 }
+}
+
+fn set_current_device_ordinal(ordinal: usize) -> usize {
+    let count = device_count();
+    assert!(ordinal < count, "RUDA device index {ordinal} out of range 0..{}", count - 1);
+    let previous = current_device_ordinal();
+    CURRENT_DEVICE.set(ordinal);
+    previous
+}
+
+fn physical_cuda_ordinal(logical: usize) -> usize {
+    let ordinals = visible_cuda_ordinals();
+    assert!(logical < ordinals.len(), "RUDA device index {logical} out of range 0..{}", ordinals.len() - 1);
+    ordinals[logical]
+}
+
+fn cuda_device() -> CudaDevice {
+    CudaDevice { index: physical_cuda_ordinal(current_device_ordinal()) }
+}
+
+fn client_for(logical: usize) -> ComputeClient<CudaRuntime> {
+    let phys = physical_cuda_ordinal(logical);
+    let mut c = CLIENTS.with(|slots| {
+        let mut slots = slots.borrow_mut();
+        if slots.len() <= logical {
+            slots.resize(logical + 1, None);
+        }
+        if slots[logical].is_none() {
+            slots[logical] = Some(CudaRuntime::client(&CudaDevice { index: phys }));
+        }
+        slots[logical].as_ref().unwrap().clone()
+    });
+    streams::bind_for(logical, &mut c);
+    c
+}
+
 fn client() -> ComputeClient<CudaRuntime> {
-    thread_local! { static CLIENT: ComputeClient<CudaRuntime> = CudaRuntime::client(&cuda_device()); }
-    let mut c=CLIENT.with(Clone::clone);
-    streams::bind(&mut c); c
+    client_for(current_device_ordinal())
 }
+
 fn sync(client: &ComputeClient<CudaRuntime>) { block_on(client.sync()).expect("RUDA CUDA synchronization failed"); }
 fn async_dispatch_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| matches!(std::env::var("RUDA_TORCH_ASYNC").as_deref(), Ok("1") | Ok("true") | Ok("yes")))
+    *ENABLED.get_or_init(|| match std::env::var("RUDA_TORCH_ASYNC").as_deref() {
+        Ok("0") | Ok("false") | Ok("no") | Ok("off") => false,
+        Ok("1") | Ok("true") | Ok("yes") | Err(_) => true,
+        _ => true,
+    })
 }
 fn finish_dispatch(client: &ComputeClient<CudaRuntime>) {
     if async_dispatch_enabled() { ASYNC_DISPATCHES.fetch_add(1, Ordering::Relaxed); } else { sync(client); }
@@ -338,10 +407,61 @@ pub unsafe extern "C" fn ruda_torch_cuda_device_index(index: *mut u32) -> i32 {
     })
 }
 
+/// Additive multi-device runtime, stream-ordered block cache, and memory ledger API.
+#[unsafe(no_mangle)]
+pub extern "C" fn ruda_torch_device_runtime_api_version() -> u32 { 1 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ruda_torch_device_runtime(
+    op: u32,
+    device: u32,
+    arg: u64,
+    out: *mut u64,
+) -> i32 {
+    checked(|| {
+        assert!(!out.is_null(), "null device_runtime output pointer");
+        let check_dev = |d: u32| -> usize {
+            let idx = d as usize;
+            let count = device_count();
+            assert!(idx < count, "RUDA device index {idx} out of range 0..{}", count - 1);
+            idx
+        };
+        let value = match op {
+            0 => device_count() as u64,
+            1 => current_device_ordinal() as u64,
+            2 => set_current_device_ordinal(check_dev(device)) as u64,
+            3 => physical_cuda_ordinal(check_dev(device)) as u64,
+            4 => {
+                streams::device_sync_for(check_dev(device));
+                0
+            }
+            5 => {
+                let filter = if device == u32::MAX {
+                    None
+                } else {
+                    Some(check_dev(device))
+                };
+                self::allocation::empty_cache(filter)
+            }
+            6 => {
+                self::allocation::reset_peak_stats(check_dev(device));
+                0
+            }
+            7 => self::allocation::memory_stat(check_dev(device), arg),
+            8 => u64::from(async_dispatch_enabled()),
+            _ => panic!("unknown RUDA device_runtime op {op}"),
+        };
+        unsafe { *out = value; }
+    })
+}
+
 // All pointer arguments below are valid, aligned, and held alive by the in-process C++ adapter.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ruda_torch_alloc(bytes: usize, allocation: *mut *mut Allocation, ptr: *mut u64) -> i32 {
     checked(|| {
+        let client = client();
+        if !async_dispatch_enabled() { sync(&client); }
+        // Delegates client.get_resource(handle.clone()) pinning to allocation::allocate.
         let (value, address) = self::allocation::allocate(bytes);
         unsafe { *ptr = address; *allocation = Box::into_raw(Box::new(value)); }
     })

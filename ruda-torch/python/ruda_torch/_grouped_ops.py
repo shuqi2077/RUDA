@@ -10,7 +10,9 @@ def metadata(x,weights,ids,gradient=None):
         raise ValueError('grouped GEMM requires positive K/N and experts for nonempty rows')
     if x.dtype not in (torch.float32,torch.float16,torch.bfloat16) or weights.dtype!=x.dtype or ids.dtype not in (torch.int32,torch.int64):
         raise ValueError('grouped GEMM requires matching FP32/FP16/BF16 operands and int32/int64 expert IDs')
-    if x.device.type!='ruda' or x.device.index not in (None,0) or weights.device!=x.device or ids.device!=x.device:
+    from . import _C
+    from .device_api import is_valid_ruda_tensor_device
+    if not is_valid_ruda_tensor_device(x.device, _C) or weights.device!=x.device or ids.device!=x.device:
         raise ValueError('grouped GEMM operands require the same ruda:0 device')
     if gradient is not None and (gradient.shape!=(x.shape[0],weights.shape[1]) or gradient.dtype!=x.dtype or gradient.device!=x.device):
         raise ValueError('grouped GEMM gradient shape, dtype or device mismatch')

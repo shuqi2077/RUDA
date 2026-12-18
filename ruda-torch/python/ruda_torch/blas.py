@@ -12,9 +12,10 @@ from .math_backend import _nvidia, get_math_backend, math_backend
 __all__ = ["gemm", "fused_gemm", "grouped_gemm", "triangular_solve"]
 
 def _tensor(value, name):
+    from .device_api import is_valid_ruda_tensor_device
     if not isinstance(value, torch.Tensor):
         raise TypeError(f"{name} must be a Tensor")
-    if value.device.type != "ruda" or value.device.index not in (None, 0):
+    if not is_valid_ruda_tensor_device(value.device, _C):
         raise ValueError(f"{name} requires native ruda:0 storage")
     if value.is_conj():
         value = value.resolve_conj()

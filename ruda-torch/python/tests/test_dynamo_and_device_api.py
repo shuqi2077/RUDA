@@ -117,3 +117,137 @@ def test_device_api_index_validation_contexts_and_memory_stats():
     device_api.reset_peak_stats()
     stats_after = device_api.compute_memory_stats(lambda: {})
     assert stats_after["workspace_bytes.peak_observed"] == 0
+
+
+def test_multi_device_c_ext_ledger_and_exchange():
+    class FakeCExt:
+        def __init__(self):
+            self.active = 0
+            self.ordinals = [2, 5]
+            self.ledgers = {
+                0: [1048576, 2097152, 8388608, 8388608, 12, 5, 4194304],
+                1: [524288, 524288, 4194304, 8388608, 4, 2, 3670016],
+            }
+
+        def device_count(self):
+            return 2
+
+        def current_device(self):
+            return self.active
+
+        def set_device(self, index):
+            self.active = int(index)
+
+        def exchange_device(self, index):
+            prev = self.active
+            self.active = int(index)
+            return prev
+
+        def physical_cuda_ordinal(self, index):
+            return self.ordinals[int(index)]
+
+        def memory_stat(self, device, kind):
+            return self.ledgers[int(device)][int(kind)]
+
+        def reset_peak_memory_stats(self, device=-1):
+            targets = [0, 1] if device < 0 else [int(device)]
+            for idx in targets:
+                row = self.ledgers[idx]
+                row[1] = row[0]
+                row[3] = row[2]
+
+    c_ext = FakeCExt()
+    assert device_api.query_device_count(c_ext) == 2
+    assert device_api.physical_cuda_ordinal_for(0, c_ext=c_ext) == 2
+    assert device_api.physical_cuda_ordinal_for(1, c_ext=c_ext) == 5
+    assert device_api.is_valid_ruda_tensor_device(torch.device("ruda:1"), c_ext)
+    assert not device_api.is_valid_ruda_tensor_device(torch.device("ruda:2"), c_ext)
+
+    with device_api.device_context("ruda:1", count=2, c_ext=c_ext):
+        assert device_api.get_current_device(count=2, c_ext=c_ext) == 1
+        assert c_ext.active == 1
+    assert device_api.get_current_device(count=2, c_ext=c_ext) == 0
+    assert c_ext.active == 0
+
+    s0 = device_api.compute_memory_stats(lambda: {}, c_ext=c_ext, device=0)
+    assert s0["allocated_bytes.all.current"] == 1048576
+    assert s0["allocated_bytes.all.peak"] == 2097152
+    assert s0["reserved_bytes.all.current"] == 8388608
+    assert s0["allocation.all.calls"] == 12
+    assert s0["cache.all.hits"] == 5
+    assert s0["inactive_split_bytes.all.current"] == 4194304
+
+    device_api.reset_peak_stats(c_ext, device=0)
+    s0_reset = device_api.compute_memory_stats(lambda: {}, c_ext=c_ext, device=0)
+    s1_untouched = device_api.compute_memory_stats(lambda: {}, c_ext=c_ext, device=1)
+    assert s0_reset["allocated_bytes.all.peak"] == 1048576
+    assert s1_untouched["reserved_bytes.all.peak"] == 8388608
+
+
+def test_ruccl_runtime_resolves_pure_ruda_without_torch_cuda(monkeypatch):
+    ruccl_runtime = importlib.import_module(NAME + "._ruccl_runtime")
+
+    events = []
+
+    class FakeStream:
+        def __init__(self, device=0):
+            self.device = device
+
+        def record_event(self):
+            events.append(("record", self.device))
+            return types.SimpleNamespace(synchronize=lambda: events.append(("event_sync", self.device)))
+
+        def synchronize(self):
+            events.append(("stream_sync", self.device))
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def fake_device_ctx(idx):
+        events.append(("enter_dev", idx))
+        try:
+            yield
+        finally:
+            events.append(("exit_dev", idx))
+
+    @contextmanager
+    def fake_stream_ctx(s):
+        events.append(("enter_stream", s.device))
+        try:
+            yield s
+        finally:
+            events.append(("exit_stream", s.device))
+
+    monkeypatch.setattr(package, "device_count", lambda: 2, raising=False)
+    monkeypatch.setattr(package, "current_device", lambda: 1, raising=False)
+    monkeypatch.setattr(
+        package,
+        "_normalize_device_index",
+        lambda d=None: 1 if d is None else (int(d.index or 1) if isinstance(d, torch.device) else int(d)),
+        raising=False,
+    )
+    monkeypatch.setattr(package, "_physical_cuda_ordinal", lambda idx=None: {0: 3, 1: 7}[int(idx)], raising=False)
+    monkeypatch.setattr(package, "Stream", FakeStream, raising=False)
+    monkeypatch.setattr(package, "current_stream", lambda idx=1: FakeStream(idx), raising=False)
+    monkeypatch.setattr(package, "device", fake_device_ctx, raising=False)
+    monkeypatch.setattr(package, "stream", fake_stream_ctx, raising=False)
+    monkeypatch.setattr(package, "synchronize", lambda idx=None: events.append(("dev_sync", idx)), raising=False)
+
+    # Forbid torch.cuda initialization completely to prove pure-ruda execution.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_device",
+        lambda: (_ for _ in ()).throw(AssertionError("torch.cuda.current_device must not be called")),
+    )
+
+    dev_type, logical, physical = ruccl_runtime.select_default_gpu_runtime(None, package_name=NAME)
+    assert (dev_type, logical, physical) == ("ruda", 1, 7)
+
+    s = ruccl_runtime.create_runtime_stream(dev_type, logical, physical, package_name=NAME)
+    assert isinstance(s, FakeStream) and s.device == 1
+    with ruccl_runtime.runtime_stream_context(dev_type, logical, physical, s, package_name=NAME):
+        ruccl_runtime.synchronize_gpu_device(physical, ruda_index=logical, package_name=NAME)
+    assert ("enter_dev", 1) in events
+    assert ("enter_stream", 1) in events
+    assert ("dev_sync", 1) in events

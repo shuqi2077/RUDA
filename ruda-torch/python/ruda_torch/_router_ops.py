@@ -9,7 +9,9 @@ def metadata(logits,indices,scoring,renormalize,scale,gradient=None):
         raise ValueError('router requires [tokens,experts] and [tokens,top_k], 1 <= top_k <= min(experts,64)')
     if logits.dtype not in (torch.float32,torch.float16,torch.bfloat16) or indices.dtype not in (torch.int32,torch.int64):
         raise ValueError('router requires FP32/FP16/BF16 logits and int32/int64 indices')
-    if logits.device!=indices.device or logits.device.type!='ruda' or logits.device.index not in (None,0):
+    from . import _C
+    from .device_api import is_valid_ruda_tensor_device
+    if logits.device!=indices.device or not is_valid_ruda_tensor_device(logits.device, _C):
         raise ValueError('router operands require ruda:0')
     if scoring not in (0,1) or type(renormalize) is not bool or not math.isfinite(scale) or scale<=0:
         raise ValueError('invalid router scoring, normalization or scale')

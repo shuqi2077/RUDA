@@ -63,10 +63,13 @@ def _gate(node):
 
 
 def _compatible(gate, activation, up, output):
+    import sys
+    from .device_api import is_valid_ruda_tensor_device
+    pkg = sys.modules.get(__package__ or '')
+    c_ext = getattr(pkg, '_C', None) if pkg is not None else None
     values = [_value(node) for node in (gate, activation, up, output)]
     first = values[0]
-    if (not isinstance(first, torch.Tensor) or first.device.type != 'ruda'
-            or first.device.index not in (None, 0)
+    if (not isinstance(first, torch.Tensor) or not is_valid_ruda_tensor_device(first.device, c_ext)
             or first.dtype not in (torch.float32, torch.float16, torch.bfloat16)
             or any(type(d) is not int or d <= 0 for d in first.shape)):
         return False

@@ -19,7 +19,8 @@ def _count():
 
 
 def _device_index(device):
-    return normalize_device_index(device, allow_none=True, count=_count())
+    from . import _C
+    return normalize_device_index(device, allow_none=True, count=query_device_count(_C), c_ext=_C)
 
 
 def register_device_interface():
@@ -45,7 +46,8 @@ def register_device_interface():
 
         @staticmethod
         def current_device():
-            return get_current_device(count=_count())
+            from . import _C
+            return get_current_device(count=query_device_count(_C), c_ext=_C)
 
         @staticmethod
         def set_device(device):
@@ -80,4 +82,5 @@ def register_device_interface():
             return True
 
     register_interface_for_device('ruda', RudaInterface)
-    register_interface_for_device('ruda:0', RudaInterface)
+    for idx in range(_count()):
+        register_interface_for_device(f'ruda:{idx}', RudaInterface)

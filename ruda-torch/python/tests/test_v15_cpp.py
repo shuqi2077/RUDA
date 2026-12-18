@@ -77,6 +77,9 @@ def tensors():
 
 def test_cpp_module_loads_current_abi_and_registrations(bridge):
     cpp,_,_=bridge;assert cpp.abi_version==10
+    assert cpp.device_runtime_api_version==1
+    assert cpp.device_count()==1 and cpp.current_device()==0
+    assert cpp.empty_cache()==0 and cpp.memory_stat(0,0)==0
     assert torch._C._dispatch_has_kernel_for_dispatch_key('aten::record_stream','PrivateUse1')
 
 @pytest.mark.parametrize('count',[0,5,7])

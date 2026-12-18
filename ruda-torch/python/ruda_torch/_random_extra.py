@@ -3,12 +3,20 @@ from contextlib import contextmanager
 import torch
 
 from . import _C
-from .random import Generator, default_generator
+from .random import Generator, default_generator, get_default_generator
+
+
+def _active_default_generator(target_device: torch.device | None = None) -> Generator:
+    if target_device is not None and target_device.type == 'ruda' and target_device.index is not None:
+        return get_default_generator(int(target_device.index))
+    if hasattr(_C, 'current_device'):
+        return get_default_generator(int(_C.current_device()))
+    return default_generator
 
 
 @contextmanager
-def _reservation(generator, blocks):
-    generator = default_generator if generator is None else generator
+def _reservation(generator, blocks, *, target_device: torch.device | None = None):
+    generator = _active_default_generator(target_device) if generator is None else generator
     if isinstance(generator, Generator):
         with generator.lock:
             if generator.counter + blocks >= 1 << 64:
@@ -31,7 +39,7 @@ def _storage(a):
 def _launch(a, op, parameters, scalars, blocks):
     _C.check_inplace(a, a)
     target = torch.empty_like(a) if a.is_conj() or a.is_neg() else a
-    with _reservation(parameters[0], blocks) as state, torch.no_grad():
+    with _reservation(parameters[0], blocks, target_device=target.device) as state, torch.no_grad():
         _C.scientific_call(op, [target], [*state, *parameters[1:]], scalars)
         if target is not a:
             a.copy_(target)

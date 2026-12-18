@@ -52,6 +52,35 @@ class Generator:
 
 
 default_generator = Generator()
+_generators_lock = RLock()
+_device_generators: dict[int, Generator] = {0: default_generator}
+_pending_all_seed: int | None = None
+
+
+def get_default_generator(device_index: int = 0) -> Generator:
+    idx = int(device_index)
+    if idx <= 0:
+        return default_generator
+    with _generators_lock:
+        gen = _device_generators.get(idx)
+        if gen is None:
+            gen = Generator(_pending_all_seed)
+            _device_generators[idx] = gen
+        return gen
+
+
+def seed_all_default_generators(seed: int, count: int = 1) -> Generator:
+    global _pending_all_seed
+    with _generators_lock:
+        default_generator.manual_seed(seed)
+        _pending_all_seed = default_generator.seed_value
+        for idx in range(1, max(1, int(count))):
+            gen = _device_generators.get(idx)
+            if gen is None:
+                _device_generators[idx] = Generator(seed)
+            else:
+                gen.manual_seed(seed)
+    return default_generator
 
 
 def uniform_(tensor, from_=0., to=1., *, generator=None):

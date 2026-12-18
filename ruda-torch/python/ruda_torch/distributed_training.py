@@ -9,12 +9,17 @@ import ctypes
 import torch
 import torch.distributed as dist
 
+from ._ruccl_runtime import (
+    resolve_ruccl_c10d_backend,
+    ruda_logical_and_physical,
+    tensor_physical_cuda_ordinal,
+)
+
 
 def gather_process_metadata(value, process_group=None):
     if str(dist.get_backend(process_group)).lower() == 'ruccl':
         group = process_group if process_group is not None else dist.distributed_c10d._get_default_group()
-        if not hasattr(group, 'gather_metadata'):
-            group = group._get_backend(torch.device('cuda', torch.cuda.current_device()))
+        group = resolve_ruccl_c10d_backend(group, package_name=__package__)
         return group.gather_metadata(value)
     result = [None] * dist.get_world_size(process_group)
     dist.all_gather_object(result, value, group=process_group)
@@ -45,6 +50,7 @@ class ReplicaGroup:
         self.transport = transport
         self.backend = str(dist.get_backend(process_group)).lower()
         self.cuda_index = None
+        self.ruda_index = None
         if self.rank < 0 or self.world_size < 1:
             raise ValueError('this process must belong to the group')
         expected = ('ruccl', 'gloo') if transport == 'ruccl' else ('nccl',) if device_type == 'ruda' else ('gloo',)
@@ -53,18 +59,13 @@ class ReplicaGroup:
         if self.backend == 'ruccl' and device_type not in ('cuda', 'ruda'):
             raise ValueError('the ruCCL process group requires CUDA or RUDA tensors')
         if device_type == 'ruda':
-            from . import _C, _native
-            if not hasattr(_C, '_cuda_alias') or not hasattr(_native, 'ruda_torch_cuda_device_index'):
-                raise RuntimeError('rebuild matching native components with distributed interop')
-            query = _native.ruda_torch_cuda_device_index
-            query.argtypes = [ctypes.POINTER(ctypes.c_uint32)]
-            query.restype = ctypes.c_int32
-            index = ctypes.c_uint32()
-            if query(ctypes.byref(index)) != 0:
-                raise RuntimeError('native CUDA device selection failed')
-            self.cuda_index = index.value
-            if torch.cuda.current_device() != self.cuda_index:
-                raise ValueError('PyTorch NCCL and RUDA must select the same visible CUDA ordinal')
+            self.ruda_index, self.cuda_index = ruda_logical_and_physical(None, package_name=__package__)
+            if transport == 'nccl':
+                from . import _C, _native
+                if not hasattr(_C, '_cuda_alias') or not hasattr(_native, 'ruda_torch_cuda_device_index'):
+                    raise RuntimeError('rebuild matching native components with distributed interop')
+                if torch.cuda.current_device() != self.cuda_index:
+                    raise ValueError('PyTorch NCCL and RUDA must select the same visible CUDA ordinal')
         self._schema = None
         self._parameters = []
         self._parameter_specs = []
@@ -75,8 +76,13 @@ class ReplicaGroup:
                 self.cuda_index = 0
             elif self.cuda_index is None:
                 self.cuda_index = torch.cuda.current_device()
-            self._ruccl = RucclTransport(self.group, self.cuda_index, algorithm=ruccl_algorithm,
-                backend='metal' if device_type == 'mps' else 'cuda' if device_type == 'ruda' else None)
+            self._ruccl = RucclTransport(
+                self.group,
+                self.cuda_index,
+                algorithm=ruccl_algorithm,
+                backend='metal' if device_type == 'mps' else 'cuda' if device_type == 'ruda' else None,
+                ruda_device=self.ruda_index,
+            )
         from ._collective_ops import group_key
         group_key(self)
 
@@ -89,6 +95,10 @@ class ReplicaGroup:
             raise ValueError('collective tensor must be contiguous on the selected device')
         if self.device_type in ('cpu', 'cuda', 'mps'):
             return tensor.detach()
+        if self.transport == 'ruccl':
+            if tensor_physical_cuda_ordinal(tensor, package_name=__package__) != self.cuda_index:
+                raise ValueError('RUDA tensor and ReplicaGroup must select the same CUDA ordinal')
+            return tensor.detach()
         from . import _C
         _C.stream_command(11)
         return _C._cuda_alias(tensor.detach(), self.cuda_index)
@@ -96,7 +106,11 @@ class ReplicaGroup:
     def _complete(self, tensors):
         # Cross-runtime ownership is fenced explicitly; no CPU copy of the tensor payload.
         if self.device_type == 'ruda':
-            torch.cuda.synchronize(self.cuda_index)
+            if self.transport == 'ruccl':
+                from . import synchronize
+                synchronize(self.ruda_index)
+            else:
+                torch.cuda.synchronize(self.cuda_index)
         for tensor in tensors:
             torch.autograd.graph.increment_version(tensor)
 

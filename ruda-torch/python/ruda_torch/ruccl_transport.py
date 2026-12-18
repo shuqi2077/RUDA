@@ -8,10 +8,21 @@ from concurrent.futures import ThreadPoolExecutor
 import torch
 import torch.distributed as dist
 
+from ._ruccl_runtime import (
+    create_runtime_stream,
+    is_valid_rank_gpu_tensor,
+    record_tensor_stream_event,
+    ruda_logical_and_physical,
+    runtime_stream_context,
+    synchronize_gpu_device,
+    synchronize_tensor_stream,
+)
+
 
 class RucclTransport:
     def __init__(self, group, device, *, algorithm='auto', backend=None,
-                 rank=None, world_size=None, rendezvous=None, cuda_transport=None, timeout_ms=300000):
+                 rank=None, world_size=None, rendezvous=None, cuda_transport=None,
+                 timeout_ms=300000, ruda_device=None):
         if algorithm not in ('auto', 'ring'):
             raise ValueError('ruCCL algorithm must be auto or ring')
         self.library = ctypes.CDLL(os.environ['RUCCL_TORCH_LIBRARY'])
@@ -32,9 +43,11 @@ class RucclTransport:
         self.rank = dist.get_rank(group) if rank is None else rank
         self.world_size = dist.get_world_size(group) if world_size is None else world_size
         self.device, self.wall_seconds = device, 0.0
+        self._ruda_device = ruda_device
         self._tensor = None
         self.interop_seconds = 0.0
         self._executor = None
+        self._async_streams = {}
         self._lock = threading.Lock()
         self.ipc = False
         self._ucx = None
@@ -52,7 +65,8 @@ class RucclTransport:
                 if path == 'auto' and len({host for host, _ in topology}) > 1:
                     path = 'ucx'
                 if path == 'ucx':
-                    self._ucx = UcxTransport(library, device, self.rank, self.world_size, gather, timeout_ms)
+                    self._ucx = UcxTransport(library, device, self.rank, self.world_size, gather, timeout_ms,
+                                             ruda_device=self._ruda_device)
                     return
             elif path == 'ucx':
                 raise ValueError('UCX rendezvous uses a ProcessGroup Store, not a loopback IPC rendezvous tuple')
@@ -96,11 +110,16 @@ class RucclTransport:
             self._tensor = Communicator(self.rank, self.world_size, (uid_bytes, port), backend=self.backend,
                 device=device, algorithm=algorithm)
 
-    def _synchronize(self):
+    def _synchronize(self, tensor=None):
         if self.backend == 'metal':
             torch.mps.synchronize()
         else:
-            torch.cuda.synchronize(self.device)
+            synchronize_gpu_device(
+                self.device,
+                ruda_index=self._ruda_device,
+                tensor=tensor,
+                package_name=__package__,
+            )
 
     def _check(self, status):
         if status:
@@ -117,8 +136,11 @@ class RucclTransport:
             return self._ipc_collective(tensor, operation, output=output, root=root)
         if tensor.dtype not in (torch.float32, torch.float16, torch.bfloat16):
             raise ValueError('ruCCL bridge supports floating tensor payloads only')
-        kind = 'mps' if self.backend == 'metal' else 'cuda'
-        if tensor.device.type != kind or tensor.device.index not in (None, self.device) or not tensor.is_contiguous():
+        if self.backend == 'metal':
+            valid_tensor = tensor.device.type == 'mps' and tensor.device.index in (None, self.device) and tensor.is_contiguous()
+        else:
+            valid_tensor = is_valid_rank_gpu_tensor(tensor, self.device, package_name=__package__)
+        if not valid_tensor:
             raise ValueError('ruCCL requires contiguous tensors on the selected rank GPU')
         if output is not None and (output.device != tensor.device or not output.is_contiguous()):
             raise ValueError('ruCCL output device/layout mismatch')
@@ -135,7 +157,7 @@ class RucclTransport:
                     target = torch.empty(destination.shape, dtype=torch.float32, device='cpu')
                     self._tensor.download_address(result, target.data_ptr())
                     destination.copy_(target.to(device=destination.device, dtype=destination.dtype))
-                    self._synchronize()
+                    self._synchronize(destination)
                     self.interop_seconds += uploaded + time.perf_counter()-started
                     return destination
                 finally:
@@ -144,7 +166,7 @@ class RucclTransport:
                 buffer.close()
         work = tensor.detach().float().contiguous()
         target = None if output is None else torch.empty_like(output, dtype=torch.float32)
-        self._synchronize()
+        self._synchronize(tensor)
         started = time.perf_counter()
         self._check(self.library.ruccl_collective(self.handle, operation, work.data_ptr(), work.numel(),
                                                 0 if target is None else target.data_ptr(), root))
@@ -158,7 +180,7 @@ class RucclTransport:
         return output
 
     def _ipc_collective(self, tensor, operation, *, output=None, root=0):
-        if tensor.device.type != 'cuda' or tensor.device.index != self.device or not tensor.is_contiguous():
+        if not is_valid_rank_gpu_tensor(tensor, self.device, package_name=__package__):
             raise ValueError('CUDA IPC requires contiguous tensors on the rank GPU')
         if output is not None and (output.dtype != tensor.dtype or output.device != tensor.device or not output.is_contiguous()):
             raise ValueError('CUDA IPC output dtype/device/layout mismatch')
@@ -174,7 +196,7 @@ class RucclTransport:
         if operation in (4, 5) and (output is None or output.numel() != expected):
             raise ValueError('CUDA IPC gather/scatter output size mismatch')
         target = None if output is None else torch.empty_like(output, dtype=work.dtype) if convert else output
-        torch.cuda.current_stream(self.device).synchronize()
+        synchronize_tensor_stream(tensor, fallback_cuda_ordinal=self.device, package_name=__package__)
         started = time.perf_counter()
         self._check(self.library.ruccl_ipc_collective(self.handle, operation, work.data_ptr(), work.numel(),
             codes[work.dtype], 0 if target is None else target.data_ptr(), root))
@@ -183,7 +205,7 @@ class RucclTransport:
         source = work if target is None else target
         if source.data_ptr() != destination.data_ptr():
             destination.copy_(source)
-            torch.cuda.current_stream(self.device).synchronize()
+            synchronize_tensor_stream(destination, fallback_cuda_ordinal=self.device, package_name=__package__)
         torch.autograd.graph.increment_version(destination)
         return destination
 
@@ -200,8 +222,9 @@ class RucclTransport:
             return self._ucx.all_to_all(tensor, output, sends, receives)
         if not self.ipc or not hasattr(self.library, 'ruccl_ipc_all_to_all'):
             raise RuntimeError('rebuild ruCCL bridge with CUDA IPC AllToAll')
-        if (tensor.device != output.device or tensor.dtype != output.dtype or tensor.device.type != 'cuda'
-            or tensor.device.index != self.device or not tensor.is_contiguous() or not output.is_contiguous()):
+        if (tensor.device != output.device or tensor.dtype != output.dtype
+            or not is_valid_rank_gpu_tensor(tensor, self.device, package_name=__package__)
+            or not output.is_contiguous()):
             raise ValueError('all-to-all requires contiguous same-dtype rank GPU tensors')
         if len(sends) != self.world_size or len(receives) != self.world_size or any(n < 0 for n in sends+receives):
             raise ValueError('all-to-all splits require one nonnegative count per rank')
@@ -209,7 +232,7 @@ class RucclTransport:
             raise ValueError('all-to-all split counts do not cover input/output')
         send_counts = (ctypes.c_size_t*self.world_size)(*sends)
         receive_counts = (ctypes.c_size_t*self.world_size)(*receives)
-        torch.cuda.current_stream(self.device).synchronize()
+        synchronize_tensor_stream(tensor, fallback_cuda_ordinal=self.device, package_name=__package__)
         with self._lock:
             self._check(self.library.ruccl_ipc_all_to_all(self.handle, tensor.data_ptr(), output.data_ptr(),
                 self._copy_dtype(tensor), send_counts, receive_counts))
@@ -221,11 +244,11 @@ class RucclTransport:
             return self._ucx.p2p(tensor, peer, tag, receive=receive)
         if not self.ipc or not hasattr(self.library, 'ruccl_ipc_p2p'):
             raise RuntimeError('rebuild ruCCL bridge with CUDA IPC P2P')
-        if tensor.device.type != 'cuda' or tensor.device.index != self.device or not tensor.is_contiguous():
+        if not is_valid_rank_gpu_tensor(tensor, self.device, package_name=__package__):
             raise ValueError('point-to-point requires a contiguous rank GPU tensor')
         if not 0 <= peer < self.world_size or peer == self.rank or not 0 <= tag <= 0x7fffffff:
             raise ValueError('invalid point-to-point peer/tag')
-        torch.cuda.current_stream(self.device).synchronize()
+        synchronize_tensor_stream(tensor, fallback_cuda_ordinal=self.device, package_name=__package__)
         self._check(self.library.ruccl_ipc_p2p(self.handle, int(receive), peer, tag,
             tensor.data_ptr(), tensor.numel(), self._copy_dtype(tensor)))
         if receive:
@@ -236,18 +259,30 @@ class RucclTransport:
         if self._executor is None:
             self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ruccl-ordered')
         if self.ipc or self._ucx is not None:
-            event = torch.cuda.current_stream(self.device).record_event()
-            if not hasattr(self, '_async_stream'):
-                self._async_stream = torch.cuda.Stream(device=self.device)
+            dev_type = tensor.device.type
+            if dev_type == 'ruda':
+                logical_idx, _ = ruda_logical_and_physical(tensor.device, package_name=__package__)
+            else:
+                logical_idx = self.device if tensor.device.index is None else int(tensor.device.index)
+            event = record_tensor_stream_event(tensor, fallback_cuda_ordinal=self.device, package_name=__package__)
+            stream_key = (dev_type, logical_idx)
+            async_stream = self._async_streams.get(stream_key)
+            if async_stream is None:
+                async_stream = create_runtime_stream(
+                    dev_type, logical_idx, self.device, package_name=__package__
+                )
+                self._async_streams[stream_key] = async_stream
             def run():
-                with torch.cuda.device(self.device), torch.no_grad(), torch.cuda.stream(self._async_stream):
+                with runtime_stream_context(
+                    dev_type, logical_idx, self.device, async_stream, package_name=__package__
+                ):
                     event.synchronize()
                     result = self.collective(tensor, 0)
-                    self._async_stream.synchronize()
+                    async_stream.synchronize()
                     return result
             future = self._executor.submit(run)
         else:
-            self._synchronize()
+            self._synchronize(tensor)
             future = self._executor.submit(self.collective, tensor, 0)
         class Work:
             def wait(self):
