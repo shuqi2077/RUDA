@@ -139,7 +139,7 @@ optional = true
 
 [dependencies.ruda-communication]
 path = "../../ruda-communication"
-version = "0.21.93"
+version = "0.21.94"
 default-features = false
 features = [ "data-service", "websocket",]
 
