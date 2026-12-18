@@ -54,7 +54,7 @@ features = [ "mutex", "spin_mutex", "portable-atomic",]
 
 [dependencies.ruda-tensor]
 path = ".."
-version = "0.21.96"
+version = "0.21.97"
 default-features = false
 features = [ "graph",]
 
