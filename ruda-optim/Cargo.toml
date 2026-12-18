@@ -121,7 +121,7 @@ version = "0.21.80"
 optional = true
 default-features = false
 path = "../ruda-tensor/device"
-version = "0.21.96"
+version = "0.21.97"
 features = [ "cuda",]
 
 [dependencies.ruda-fusion]
