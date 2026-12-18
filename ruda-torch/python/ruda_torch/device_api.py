@@ -88,13 +88,38 @@ def query_device_count(c_ext: Any = None) -> int:
     return 1
 
 
-def is_valid_ruda_tensor_device(device: torch.device, c_ext: Any = None) -> bool:
+def _parse_device_type_and_index(device: Any) -> tuple[str, int | None]:
+    if isinstance(device, str):
+        text = device.strip()
+        if text == "ruda":
+            return ("ruda", None)
+        if text.startswith("ruda:"):
+            suffix = text[5:]
+            if not suffix or not (
+                suffix.isdigit() or (suffix[0] == "-" and suffix[1:].isdigit())
+            ):
+                raise ValueError(f"invalid RUDA device string: {device!r}")
+            return ("ruda", int(suffix))
+        parsed = torch.device(text)
+        return (parsed.type, parsed.index)
+    if isinstance(device, torch.device) or (
+        hasattr(device, "type") and hasattr(device, "index")
+    ):
+        return (str(device.type), None if device.index is None else int(device.index))
+    raise TypeError(f"unsupported device specification: {device!r}")
+
+
+def is_valid_ruda_tensor_device(device: Any, c_ext: Any = None) -> bool:
     """Return True if ``device`` is a valid ``ruda`` or ``ruda:i`` device for ``c_ext``."""
-    if device.type != "ruda":
+    try:
+        dev_type, dev_idx = _parse_device_type_and_index(device)
+    except (TypeError, ValueError, RuntimeError):
         return False
-    if device.index is None:
+    if dev_type != "ruda":
+        return False
+    if dev_idx is None:
         return True
-    return 0 <= int(device.index) < query_device_count(c_ext)
+    return 0 <= int(dev_idx) < query_device_count(c_ext)
 
 
 def physical_cuda_ordinal_for(index: int, *, c_ext: Any = None) -> int:
@@ -118,13 +143,11 @@ def normalize_device_index(
         return get_current_device(count=count, c_ext=c_ext)
     if type(device) is int:
         index = device
-    elif isinstance(device, (str, torch.device)):
-        parsed = torch.device(device) if isinstance(device, str) else device
-        if parsed.type != "ruda":
-            raise ValueError(f"expected a ruda device, got {parsed!r}")
-        index = get_current_device(count=count, c_ext=c_ext) if parsed.index is None else int(parsed.index)
     else:
-        raise TypeError(f"unsupported device specification: {device!r}")
+        dev_type, dev_idx = _parse_device_type_and_index(device)
+        if dev_type != "ruda":
+            raise ValueError(f"expected a ruda device, got {device!r}")
+        index = get_current_device(count=count, c_ext=c_ext) if dev_idx is None else int(dev_idx)
 
     if not (0 <= index < count):
         if count == 1:

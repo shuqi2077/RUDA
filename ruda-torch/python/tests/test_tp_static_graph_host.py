@@ -10,9 +10,6 @@ import types
 import pytest
 import torch
 
-if getattr(torch._C, "_get_privateuse1_backend_name", lambda: "")() != "ruda":
-    torch.utils.rename_privateuse1_backend("ruda")
-
 NAME = "ruda_tp_static_graph_host_pkg"
 package = types.ModuleType(NAME)
 package.__path__ = [str(Path(__file__).resolve().parents[1] / "ruda_torch")]

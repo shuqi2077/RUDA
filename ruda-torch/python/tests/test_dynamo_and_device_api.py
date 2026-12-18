@@ -10,9 +10,6 @@ import pytest
 import torch
 from torch.fx.experimental.proxy_tensor import make_fx
 
-if getattr(torch._C, "_get_privateuse1_backend_name", lambda: "")() != "ruda":
-    torch.utils.rename_privateuse1_backend("ruda")
-
 NAME = "ruda_dynamo_device_host_test"
 package = types.ModuleType(NAME)
 package.__path__ = [str(Path(__file__).resolve().parents[1] / "ruda_torch")]
@@ -163,8 +160,9 @@ def test_multi_device_c_ext_ledger_and_exchange():
     assert device_api.query_device_count(c_ext) == 2
     assert device_api.physical_cuda_ordinal_for(0, c_ext=c_ext) == 2
     assert device_api.physical_cuda_ordinal_for(1, c_ext=c_ext) == 5
-    assert device_api.is_valid_ruda_tensor_device(torch.device("ruda:1"), c_ext)
-    assert not device_api.is_valid_ruda_tensor_device(torch.device("ruda:2"), c_ext)
+    assert device_api.is_valid_ruda_tensor_device("ruda:1", c_ext)
+    assert device_api.is_valid_ruda_tensor_device(types.SimpleNamespace(type="ruda", index=1), c_ext)
+    assert not device_api.is_valid_ruda_tensor_device("ruda:2", c_ext)
 
     with device_api.device_context("ruda:1", count=2, c_ext=c_ext):
         assert device_api.get_current_device(count=2, c_ext=c_ext) == 1
