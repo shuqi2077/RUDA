@@ -8836,7 +8836,7 @@ dependencies = [
 
 [[package]]
 name = "ruda-tensor-host"
-version = "0.21.93"
+version = "0.21.94"
 dependencies = [
  "aligned-vec",
  "bytemuck",
