@@ -60,7 +60,7 @@ default-features = false
 
 [dependencies.ruda-tensor-remote]
 path = "../ruda-tensor/remote"
-version = "0.21.70"
+version = "0.21.71"
 optional = true
 default-features = false
 

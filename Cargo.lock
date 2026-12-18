@@ -8864,7 +8864,7 @@ dependencies = [
 
 [[package]]
 name = "ruda-tensor-remote"
-version = "0.21.70"
+version = "0.21.71"
 dependencies = [
  "async-channel",
  "axum",
