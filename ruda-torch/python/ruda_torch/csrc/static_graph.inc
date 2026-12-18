@@ -22,16 +22,6 @@ class StaticGraphBridge {
   uint64_t stream_=0, edges_=0;
   bool tracked_=false;
   std::mutex mutex_;
-  std::mutex& mutex() { return mutex_; }
-  c10::DeviceIndex device_index() const { return device_index_; }
-  void* raw_plan() const {
-    TORCH_CHECK(plan_, "static graph is closed");
-    return plan_;
-  }
-  void prepare_parallel_run() {
-    check_bindings();
-    for(size_t i=inputs_;i<tensors_.size();++i) tensors_[i].unsafeGetTensorImpl()->bump_version();
-  }
   uint64_t command(uint32_t op) {
     ScopedDeviceIndex device_scope(device_index_);
     uint64_t value=0;
@@ -64,6 +54,16 @@ class StaticGraphBridge {
     }
   }
  public:
+  std::mutex& mutex() { return mutex_; }
+  c10::DeviceIndex device_index() const { return device_index_; }
+  void* raw_plan() const {
+    TORCH_CHECK(plan_, "static graph is closed");
+    return plan_;
+  }
+  void prepare_parallel_run() {
+    check_bindings();
+    for(size_t i=inputs_;i<tensors_.size();++i) tensors_[i].unsafeGetTensorImpl()->bump_version();
+  }
   StaticGraphBridge(const std::vector<at::Tensor>& tensors,size_t inputs,
                     const std::vector<uint32_t>& words,const std::vector<float>& scalars,
                     bool tracked,bool infer):tensors_(tensors),inputs_(inputs),tracked_(tracked) {
