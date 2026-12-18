@@ -456,7 +456,7 @@ class OperationRegion(torch.nn.Module):
         self._cache=OrderedDict();self._lock=RLock();self._closed=False
 
     def forward(self,*values):
-        from ._compile_native import NativeCoverageError,_stream_id
+        from ._compile_native import NativeCoverageError,_resolve_stream_id
         with self._lock:
             self.state.check_open()
             if self._closed:raise RuntimeError('native operation region closed')
@@ -482,7 +482,7 @@ class OperationRegion(torch.nn.Module):
                     return owned[0] if args[1]==2 else owned
                 return result
             from . import _C
-            key=(_stream_id(inputs[0].device),torch.is_inference_mode_enabled(),
+            key=(_resolve_stream_id(inputs[0].device),torch.is_inference_mode_enabled(),
                  tuple((_shape(t),t.dtype,t.device) for t in inputs),tuple(specs),integers,scalars,score_shape)
             if self.kind==26:key=(*key,extra['output_strides'])
             borrowed=_weight_bindings(self.kind,inputs,integers)

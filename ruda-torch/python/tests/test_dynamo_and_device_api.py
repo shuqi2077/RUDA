@@ -10,6 +10,9 @@ import pytest
 import torch
 from torch.fx.experimental.proxy_tensor import make_fx
 
+if getattr(torch._C, "_get_privateuse1_backend_name", lambda: "")() != "ruda":
+    torch.utils.rename_privateuse1_backend("ruda")
+
 NAME = "ruda_dynamo_device_host_test"
 package = types.ModuleType(NAME)
 package.__path__ = [str(Path(__file__).resolve().parents[1] / "ruda_torch")]

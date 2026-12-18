@@ -534,9 +534,18 @@ def _native_available():
     return _graph_available
 
 
-def _stream_id(device=None):
+def _default_stream_id(device=None):
     from ._streams import current_stream
     return current_stream(device).stream_id
+
+
+_stream_id = _default_stream_id
+
+
+def _resolve_stream_id(device=None):
+    if _stream_id is _default_stream_id:
+        return _stream_id(device if getattr(device, 'type', None) == 'ruda' else None)
+    return _stream_id()
 
 
 def _build_graph(inputs, nodes, outputs, device=None):
@@ -621,7 +630,7 @@ class NativeRegion(torch.nn.Module):
                 return self.reference(*args)
 
             target_device = args[0].device if args else self.device
-            stream = _stream_id(target_device)
+            stream = _resolve_stream_id(target_device)
             bound = tuple(isinstance(t, torch.nn.Parameter) and self.phase == 'inference' for t in args)
             key = (stream, torch.is_inference_mode_enabled(),
                    tuple((tuple(t.shape), tuple(t.stride()), t.dtype, t.device,

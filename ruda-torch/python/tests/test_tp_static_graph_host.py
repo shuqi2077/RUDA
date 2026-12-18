@@ -10,6 +10,9 @@ import types
 import pytest
 import torch
 
+if getattr(torch._C, "_get_privateuse1_backend_name", lambda: "")() != "ruda":
+    torch.utils.rename_privateuse1_backend("ruda")
+
 NAME = "ruda_tp_static_graph_host_pkg"
 package = types.ModuleType(NAME)
 package.__path__ = [str(Path(__file__).resolve().parents[1] / "ruda_torch")]
@@ -158,6 +161,31 @@ def _simulate_multi_rank_plan(
                 axis = int(scalar)
                 repeats = spec.shape[axis] // a.shape[axis]
                 out.copy_(a.repeat_interleave(repeats, dim=axis))
+            elif op == 207:
+                code = int(scalar)
+                pa = tuple((code >> (3 * d)) & 7 for d in range(3))
+                pb = tuple((code >> (9 + 3 * d)) & 7 for d in range(3))
+                out.copy_(torch.bmm(a.permute(pa), ts[b_idx].permute(pb)))
+            elif op == 217:
+                b = ts[b_idx]
+                variants = graph_spec.bmm_layout_variants(a.ndim)
+                right_code, left_code = divmod(int(scalar), variants)
+
+                def _materialize_bmm_layout(tensor: torch.Tensor, op_code: int, batch_total: int) -> torch.Tensor:
+                    axes, repeat_pos = graph_spec.bmm_layout_axes(tensor.ndim, op_code)
+                    p = tensor.permute(axes)
+                    natural_batches = 1
+                    for dim_sz in p.shape[:-2]:
+                        natural_batches *= dim_sz
+                    repeats = batch_total // natural_batches
+                    p = p.unsqueeze(repeat_pos)
+                    expanded_shape = list(p.shape)
+                    expanded_shape[repeat_pos] = repeats
+                    return p.expand(*expanded_shape).reshape(batch_total, p.shape[-2], p.shape[-1])
+
+                lhs = _materialize_bmm_layout(a, left_code, spec.shape[0])
+                rhs = _materialize_bmm_layout(b, right_code, spec.shape[0])
+                out.copy_(torch.bmm(lhs, rhs))
             else:
                 raise AssertionError(f"unhandled simulator op code {op}")
 
