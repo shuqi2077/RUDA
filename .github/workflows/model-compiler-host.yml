@@ -39,6 +39,8 @@ jobs:
             ruda-torch/python/tests/test_static_graph_spec.py \
             ruda-torch/python/tests/test_static_graph_optimizer.py \
             ruda-torch/python/tests/test_static_graph_training.py \
+            ruda-torch/python/tests/test_dynamo_and_device_api.py \
+            ruda-torch/python/tests/test_tp_static_graph_host.py \
             --junitxml=model-compiler-python.xml
       - name: Compile actual C++ bridge and test host protocols
         run: |
@@ -49,11 +51,18 @@ jobs:
           RUDA_CPP_TEST_LIBRARY="$(realpath "$library")" python -m pytest -q \
             ruda-torch/python/tests/test_model_compile_cpp.py \
             --junitxml=model-compiler-cpp/model-tracing.xml
+          RUDA_CPP_TEST_LIBRARY="$(realpath "$library")" python -m pytest -q \
+            ruda-torch/python/tests/test_tp_static_graph_cpp.py \
+            --junitxml=model-compiler-cpp/tp-static-graph.xml
       - name: Reject empty/skipped test suites
         run: |
           python - <<'PY'
           import xml.etree.ElementTree as ET
-          for path in ('model-compiler-python.xml', 'model-compiler-cpp/model-tracing.xml'):
+          for path in (
+              'model-compiler-python.xml',
+              'model-compiler-cpp/model-tracing.xml',
+              'model-compiler-cpp/tp-static-graph.xml',
+          ):
               cases = list(ET.parse(path).getroot().iter('testcase'))
               assert cases and all(c.find(tag) is None for c in cases
                                    for tag in ('skipped', 'error', 'failure')), path

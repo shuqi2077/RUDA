@@ -124,8 +124,14 @@ def _root_capable():
     return getattr(sys.modules.get(__package__),'_graph_root_available',False)
 
 
+def _c_ext():
+    pkg = sys.modules.get(__package__ or '')
+    return getattr(pkg, '_C', None) if pkg is not None else None
+
+
 def _lower_factory(node,kind,args,kwargs,value):
-    if not _factory_capable() or not isinstance(value,torch.Tensor) or value.device.type!='ruda' or value.device.index not in (None,0):return None
+    from .device_api import is_valid_ruda_tensor_device
+    if not _factory_capable() or not isinstance(value,torch.Tensor) or not is_valid_ruda_tensor_device(value.device,_c_ext()):return None
     if value.layout!=torch.strided or not value.is_contiguous() or any(type(d) is not int or d<(0 if _empty_capable() else 1) for d in value.shape):return None
     if set(kwargs)-{'dtype','layout','device','pin_memory','memory_format','step'}:return None
     if kwargs.get('layout') not in (None,torch.strided) or kwargs.get('pin_memory') not in (None,False):return None
@@ -528,9 +534,9 @@ def _native_available():
     return _graph_available
 
 
-def _stream_id():
+def _stream_id(device=None):
     from ._streams import current_stream
-    return current_stream().stream_id
+    return current_stream(device).stream_id
 
 
 def _build_graph(inputs, nodes, outputs, device=None):
@@ -540,9 +546,10 @@ def _build_graph(inputs, nodes, outputs, device=None):
 
 
 def _input_spec(value):
+    from .device_api import is_valid_ruda_tensor_device
     if not isinstance(value, torch.Tensor):
         raise ValueError('native regions require tensor inputs')
-    if value.device.type != 'ruda' or value.device.index not in (None, 0):
+    if not is_valid_ruda_tensor_device(value.device, _c_ext()):
         raise ValueError('native regions require ruda:0 (no implicit device transfer)')
     if value.layout != torch.strided:
         raise ValueError('native regions require dense strided tensors')
@@ -584,6 +591,8 @@ class NativeRegion(torch.nn.Module):
                 reason = 'native static graph extension unavailable'
             else:
                 try:
+                    if len({value.device for value in args}) > 1:
+                        raise ValueError('native regions require all tensor inputs on the same RUDA device')
                     specs = {name: _input_spec(value) for name, value in zip(self.names, args, strict=True)}
                     plan_layout(specs, self.nodes, self.outputs,layout_api=int(_layout_capable()),empty_api=int(_empty_capable()),root_api=int(_root_capable()))
                     if any(node.dtype in FP8_DTYPES for node in self.nodes) and not getattr(sys.modules.get(__package__),'_graph_fp8_available',False):
@@ -611,7 +620,8 @@ class NativeRegion(torch.nn.Module):
                 self.state.reason(self.phase, reason)
                 return self.reference(*args)
 
-            stream = _stream_id()
+            target_device = args[0].device if args else self.device
+            stream = _stream_id(target_device)
             bound = tuple(isinstance(t, torch.nn.Parameter) and self.phase == 'inference' for t in args)
             key = (stream, torch.is_inference_mode_enabled(),
                    tuple((tuple(t.shape), tuple(t.stride()), t.dtype, t.device,
@@ -629,7 +639,7 @@ class NativeRegion(torch.nn.Module):
                         self.state.add('native_cache_evictions')
                     buffers = {name: t.detach() if direct else torch.empty_like(t, memory_format=torch.contiguous_format)
                                for name,t,direct in zip(self.names,args,bound,strict=True)}
-                    graph = _build_graph(buffers, self.nodes, self.outputs, self.device)
+                    graph = _build_graph(buffers, self.nodes, self.outputs, target_device)
                     entry = graph, buffers
                     self._cache[key] = entry
                     self.state.add('native_builds')

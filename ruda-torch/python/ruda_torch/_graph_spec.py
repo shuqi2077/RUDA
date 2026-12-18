@@ -69,6 +69,16 @@ class GraphOp:
     def copy(cls, output, value): return cls('copy',output,value)
     @classmethod
     def rms_norm(cls, output, value, weight=None, *, eps=1e-5): return cls('rms_norm',output,value,weight,eps)
+    @classmethod
+    def tp_all_reduce(cls, output, value, comm, *, slot=0):
+        if type(slot) is not int or not 0 <= slot < 32768:
+            raise ValueError('TP all-reduce slot must be an integer in 0..32767')
+        return cls('tp_all_reduce', output, value, comm, float(slot))
+    @classmethod
+    def tp_residual_all_reduce(cls, output, value, residual, comm, *, slot=0):
+        if type(slot) is not int or not 0 <= slot < 32768:
+            raise ValueError('TP residual all-reduce slot must be an integer in 0..32767')
+        return cls('tp_residual_all_reduce', output, value, residual, float(slot), third=comm)
 
 # API 3 operators. Codes reuse the production pointwise dispatch where possible.
 UNARY_CODES = {'copy': 0, 'relu': 3, 'exp': 9, 'log': 10, 'sqrt': 11,
@@ -95,8 +105,10 @@ ROTARY_CODES = {'rotary_add':201,'rotary_sub':202}
 PRODUCT_REDUCE_CODES = {'mul_sum_keepdim':203,'mul_sum':204,'mul_mean_keepdim':205,'mul_mean':206}
 STRIDED_TRANSFORM_CODES = {'slice_strided_copy':212,'slice_strided_backward':213,'slice_strided_scatter':214,
     'repeat_copy':215,'repeat_interleave_copy':216}
+TP_COLLECTIVE_CODES = {'tp_all_reduce': 219, 'tp_residual_all_reduce': 220}
 CODES = {**UNARY_CODES, **BINARY_CODES, **SCALAR_CODES, **MATMUL_CODES,
     **ROTARY_CODES, **PRODUCT_REDUCE_CODES, **ABS_EXTREMUM_CODES, **STRIDED_TRANSFORM_CODES,
+    **TP_COLLECTIVE_CODES,
     'bmm_permuted':207,'group_masked_fill':210,'bmm_grouped':211,'bmm_layout':217,'block_scaled_cast':218,
     'pack_nibbles':193, 'segment_sum':194, 'segment_sum_exp':195,
     'rms_norm': 100, 'softmax': 102, 'log_softmax': 103, 'sum_keepdim': 104,
@@ -187,13 +199,34 @@ def plan_layout(inputs: Mapping[str,TensorSpec], nodes: Sequence[GraphOp], outpu
         if spec.dtype not in ('float32','float16','bfloat16') and node.kind not in (
                 'copy','reshape_copy','permute_copy','cast','expand_copy','block_scaled_cast','pack_nibbles','index_select','gather','embedding',*STRIDED_TRANSFORM_CODES,*TRANSFORM_CODES,*PREDICATE_CODES,*FACTORY_CODES,*MASK_CODES):
             raise ValueError('nonfloating graph storage requires layout/copy/indexing operations')
-        if node.third is not None and node.kind not in ('where',*ROTARY_CODES):raise ValueError('operator does not accept a third tensor input')
+        if node.third is not None and node.kind not in ('where',*ROTARY_CODES,'tp_residual_all_reduce'):raise ValueError('operator does not accept a third tensor input')
         if node.step is not None and node.kind not in ('arange_integer','arange_float'):raise ValueError('only arange has a step')
         if isinstance(node.scalar,bool): raise TypeError('graph scalar must be a finite number')
         try: scalar=struct.unpack('<f',struct.pack('<f',float(node.scalar)))[0]
         except (TypeError,ValueError,OverflowError,struct.error) as exc: raise ValueError('invalid FP32 scalar') from exc
         if not math.isfinite(scalar) and node.kind not in (*PREDICATE_CODES,'full','group_masked_fill'): raise ValueError('graph scalar must be finite in FP32')
-        if node.kind=='block_scaled_cast':
+        if node.kind in TP_COLLECTIVE_CODES:
+            if (node.shape is not None or node.dtype is not None
+                    or spec.dtype not in ('float32','float16','bfloat16') or 0 in spec.shape
+                    or scalar!=node.scalar or not scalar.is_integer() or not 0<=scalar<32768
+                    or (math.copysign(1.,scalar)<0 and scalar==0)):
+                raise ValueError('invalid TP all-reduce input or slot')
+            slot_val=int(scalar)
+            if node.kind=='tp_all_reduce':
+                if node.right not in ids or node.third is not None:
+                    raise ValueError('tp_all_reduce requires input and communicator descriptor')
+                b=ids[node.right];comm_spec=specs[b]
+            else:
+                if node.right not in ids or node.third not in ids:
+                    raise ValueError('tp_residual_all_reduce requires input, residual and communicator descriptor')
+                b=ids[node.right]
+                if specs[b]!=spec:
+                    raise ValueError('tp_residual_all_reduce operand shape/dtype mismatch')
+                comm_id=ids[node.third];comm_spec=specs[comm_id]
+                scalar=float((slot_val<<9)|comm_id)
+            if comm_spec!=TensorSpec((24,),'int64'):
+                raise ValueError('TP all-reduce requires a (24,) int64 communicator descriptor tensor')
+        elif node.kind=='block_scaled_cast':
             if (node.right not in ids or node.shape is not None or node.dtype is not None
                     or len(spec.shape)!=2 or 0 in spec.shape
                     or spec.dtype not in ('float32','float16','bfloat16',*FP8_DTYPES)

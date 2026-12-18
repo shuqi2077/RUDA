@@ -18,23 +18,37 @@ class StaticGraphBridge {
   std::vector<at::Tensor> tensors_;
   std::vector<Snapshot> snapshots_;
   size_t inputs_=0;
+  c10::DeviceIndex device_index_=0;
   uint64_t stream_=0, edges_=0;
   bool tracked_=false;
   std::mutex mutex_;
+  std::mutex& mutex() { return mutex_; }
+  c10::DeviceIndex device_index() const { return device_index_; }
+  void* raw_plan() const {
+    TORCH_CHECK(plan_, "static graph is closed");
+    return plan_;
+  }
+  void prepare_parallel_run() {
+    check_bindings();
+    for(size_t i=inputs_;i<tensors_.size();++i) tensors_[i].unsafeGetTensorImpl()->bump_version();
+  }
   uint64_t command(uint32_t op) {
+    ScopedDeviceIndex device_scope(device_index_);
     uint64_t value=0;
     check(static_graph_native(op,&plan_,nullptr,0,nullptr,0,0,0,&value));
     return value;
   }
   void check_bindings() const {
     TORCH_CHECK(plan_,"static graph is closed");
+    ScopedDeviceIndex device_scope(device_index_);
     TORCH_CHECK(stream_command(0)==stream_,"static graph replay must use its creation stream");
     for(size_t i=0;i<tensors_.size();++i) {
       const auto& t=tensors_[i]; const auto& s=snapshots_[i];
       TORCH_CHECK(!t.requires_grad(),"static graph is inference-only");
       // Replay needs identity/metadata checks, not fresh Descriptor vectors.
       // Keep every safety guard from Argument, then compare borrowed array views.
-      validate(t.device());
+      TORCH_CHECK(resolve_device_index(t.device())==device_index_,
+                  "static graph tensor moved to a different RUDA device");
       TORCH_CHECK(!t.is_conj() && !t.is_neg(), "RUDA does not support unresolved view bits");
       const auto storage=t.storage();
       TORCH_CHECK(storage.data_ptr().get_deleter()==release,"tensor is not allocated by RUDA");
@@ -57,10 +71,13 @@ class StaticGraphBridge {
     TORCH_CHECK(scalars.size()>0 && scalars.size()<=256
       && tensors.size()<=512 && tensors.size()==inputs+scalars.size()
       && words.size()==scalars.size()*3,"invalid static graph header");
+    device_index_=resolve_device_index(tensors_[0].device());
+    ScopedDeviceIndex device_scope(device_index_);
     std::vector<std::unique_ptr<Argument>> args;
     std::vector<Descriptor> descriptors;
     for(const auto& t:tensors_) {
-      validate(t.device());
+      TORCH_CHECK(resolve_device_index(t.device())==device_index_,
+        "static graph requires all tensors on the same RUDA device");
       TORCH_CHECK(t.layout()==c10::Layout::Strided && t.is_contiguous()
         && t.dim()>=0 && t.dim()<=8 && t.numel()<=std::numeric_limits<uint32_t>::max(),
         "static graph requires contiguous rank 0..8 tensors");
@@ -88,7 +105,27 @@ class StaticGraphBridge {
       TORCH_CHECK((dtype_code(x.scalar_type())<=2 && dtype_code(y.scalar_type())<=2)
         || op==0 || op==218 || (op>=112 && op<=115) || (op>=134 && op<=136) || (op>=140 && op<=172) || op==193 || (op>=212 && op<=216),
         "nonfloating graph tensors require storage/layout/indexing operations");
-      if(op==218) {
+      if(op==219 || op==220) {
+        TORCH_CHECK(b<out && dtype_code(x.scalar_type())<=2 && x.numel()>0
+          && std::isfinite(scalars[i]) && scalars[i]>=0 && std::floor(scalars[i])==scalars[i],
+          "invalid TP all-reduce graph input or slot encoding");
+        uint32_t comm_idx=b, slot=0;
+        if(op==219) {
+          TORCH_CHECK(scalars[i]<32768.0f,"TP all-reduce slot out of range");
+          slot=uint32_t(scalars[i]);
+        } else {
+          TORCH_CHECK(scalars[i]<16777216.0f,"TP residual all-reduce encoding out of range");
+          const auto& residual=tensors_[b];
+          TORCH_CHECK(residual.sizes()==x.sizes() && residual.scalar_type()==x.scalar_type(),
+            "TP residual all-reduce operand shape/dtype mismatch");
+          const uint32_t code=uint32_t(scalars[i]);
+          comm_idx=code&511u; slot=code>>9;
+          TORCH_CHECK(comm_idx<out && slot<32768u,"TP residual all-reduce comm/slot out of range");
+        }
+        const auto& comm=tensors_[comm_idx];
+        TORCH_CHECK(comm.scalar_type()==at::kLong && comm.dim()==1 && comm.numel()==24,
+          "TP all-reduce requires a 24-word int64 communicator descriptor tensor");
+      } else if(op==218) {
         const auto dtype=dtype_code(x.scalar_type());
         TORCH_CHECK(b<out && (dtype<=2 || dtype==12 || dtype==13 || dtype==15)
           && y.scalar_type()==at::kFloat && x.dim()==2 && x.numel()>0
@@ -454,6 +491,8 @@ class StaticGraphBridge {
       }
       if(n.op==147 || n.op==201 || n.op==202) {
         const size_t third=size_t(n.scalar);last[third]=std::max(last[third],out);consumed[third]=true;
+      } else if(n.op==220) {
+        const size_t third=size_t(uint32_t(n.scalar)&511u);last[third]=std::max(last[third],out);consumed[third]=true;
       }
     }
     for(size_t i=0;i<tensors_.size();++i)
@@ -478,6 +517,7 @@ class StaticGraphBridge {
   }
   ~StaticGraphBridge() {
     if(plan_) {
+      ScopedDeviceIndex device_scope(device_index_);
       uint64_t ignored=0;
       if(static_graph_native(4,&plan_,nullptr,0,nullptr,0,0,0,&ignored))
         std::fprintf(stderr,"RUDA static graph cleanup failed (native resources retained): %s\n",error_native());

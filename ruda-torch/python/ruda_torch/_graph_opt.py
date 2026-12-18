@@ -46,7 +46,7 @@ def _prune(nodes: tuple[GraphOp, ...], outputs: tuple[str, ...]):
     retained = []
     eliminated = []
     for node in reversed(nodes):
-        if node.output not in needed:
+        if node.output not in needed and node.kind not in ('tp_all_reduce', 'tp_residual_all_reduce'):
             eliminated.append(node.output)
             continue
         retained.append(node)
@@ -553,7 +553,7 @@ def plan_storage(layout: Layout, *, reuse: bool = False) -> tuple[int, ...]:
     for i in range(len(layout.scalars)):
         out = layout.inputs + i
         op, a, b = layout.words[3*i:3*i+3]
-        for value in ((a,) if op in (161,172) else (a,b,int(layout.scalars[i])) if op in (147,201,202) else (a,b)):
+        for value in ((a,) if op in (161,172) else (a,b,int(layout.scalars[i])) if op in (147,201,202) else (a,b,int(layout.scalars[i])&511) if op==220 else (a,b)):
             if value != NO_WEIGHT:
                 last[value] = max(last[value], out)
                 consumed.add(value)

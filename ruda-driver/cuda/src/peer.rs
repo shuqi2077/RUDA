@@ -102,6 +102,20 @@ impl PeerBuffer {
         &self.client
     }
 
+    /// Zero-initialize the entire peer allocation on its owning device service queue.
+    pub fn zero_fill(&self) -> Result<(), ServerError> {
+        let pointer = self.pointer;
+        let bytes = self.bytes;
+        if bytes == 0 {
+            return Ok(());
+        }
+        unsafe {
+            interop::client_scope(&self.client, move |s| {
+                status(cuMemsetD8Async(pointer, 0, bytes, s.stream as CUstream))
+            })
+        }
+    }
+
     /// Enqueue a stream-ordered device-to-device copy from a native GPU address into this
     /// IPC-exportable peer buffer at `dst_byte_offset` without blocking the host.
     ///
@@ -257,5 +271,51 @@ impl Drop for PeerEvent {
                 status(cuEventDestroy_v2(raw as CUevent))
             })
         };
+    }
+}
+
+/// Enable direct intra-process P2P memory access from `local`'s CUDA context to `peer`'s CUDA context.
+///
+/// Returns `Ok(true)` if `local` and `peer` share a context or P2P access is supported and enabled
+/// (including if it was already enabled), or `Ok(false)` if hardware/topology does not allow direct
+/// peer mapping between the two devices.
+pub fn enable_peer_access(
+    local: &ComputeClient<CudaRuntime>,
+    peer: &ComputeClient<CudaRuntime>,
+) -> Result<bool, ServerError> {
+    let (local_ctx, local_dev) = unsafe {
+        interop::client_scope(local, move |s| {
+            let mut dev: CUdevice = 0;
+            status(cuCtxGetDevice(&mut dev))?;
+            Ok((s.context, dev))
+        })
+    }?;
+    let (peer_ctx, peer_dev) = unsafe {
+        interop::client_scope(peer, move |s| {
+            let mut dev: CUdevice = 0;
+            status(cuCtxGetDevice(&mut dev))?;
+            Ok((s.context, dev))
+        })
+    }?;
+    if local_ctx == peer_ctx || local_dev == peer_dev {
+        return Ok(true);
+    }
+    unsafe {
+        interop::client_scope(local, move |_| {
+            let mut can_access: core::ffi::c_int = 0;
+            status(cuDeviceCanAccessPeer(&mut can_access, local_dev, peer_dev))?;
+            if can_access == 0 {
+                return Ok(false);
+            }
+            let res = cuCtxEnablePeerAccess(peer_ctx as CUcontext, 0);
+            if res == CUresult::CUDA_SUCCESS
+                || res == CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED
+            {
+                Ok(true)
+            } else {
+                status(res)?;
+                Ok(true)
+            }
+        })
     }
 }

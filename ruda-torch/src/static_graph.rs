@@ -71,6 +71,9 @@ fn prepare(state_client: &ComputeClient<CudaRuntime>, ts: &[View], n: &NodeSpec,
 {
     if let Some(kernel)=super::graph_factory::prepare(state_client,ts,n,output) {return kernel;}
     if let Some(kernel)=super::graph_reduce::prepare(state_client,ts,n,output) {return kernel;}
+    if matches!(n.op,219|220) {
+        return super::tp_static_graph::prepare_graph_node(state_client,ts,n,output);
+    }
     if n.op==218 {
         return super::graph_block_scale::prepare(state_client,&ts[n.a as usize],&ts[n.b as usize],&ts[output],n.scalar as usize);
     }
@@ -245,6 +248,48 @@ pub extern "C" fn ruda_torch_graph_group_mask_api_version() -> u32 { 1 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ruda_torch_graph_transform_api_version() -> u32 { 1 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ruda_torch_graph_tp_api_version() -> u32 { 1 }
+
+pub(super) fn execute_on_worker(native: &NativeStaticGraph, eager: bool) -> Result<(), String> {
+    let (result, indexing_result) = {
+        let mut state = native.state.lock().map_err(|_| "static graph lock poisoned".to_string())?;
+        let res = (|| -> Result<(), ruda::runtime::server::ServerError> {
+            if !eager {
+                state.replay()?;
+                REPLAYS.fetch_add(1, Ordering::Relaxed);
+            } else {
+                let State { client, tensors, nodes, inputs, indexing, reduction_scratch, .. } = &mut *state;
+                for prepared in prepare_all(client, tensors, nodes, *inputs, indexing, reduction_scratch) {
+                    let (task, count, args, origin) = prepared.into_parts();
+                    origin.launch(task, count, args);
+                }
+                EAGER_RUNS.fetch_add(1, Ordering::Relaxed);
+            }
+            LAUNCHES.fetch_add(state.kernels as u64, Ordering::Relaxed);
+            finish_dispatch(&state.client);
+            if state.indexing.enabled() {
+                state.synchronize()?;
+            }
+            Ok(())
+        })();
+        let idx_res = if res.is_ok() {
+            state.indexing.check(&state.client)
+        } else {
+            Ok(())
+        };
+        (res, idx_res)
+    };
+    result.map_err(|e| format!("native static graph command failed: {e:?}"))?;
+    indexing_result.map_err(|e| format!("native static graph indexing failed: {e}"))?;
+    Ok(())
+}
+
+pub(super) fn synchronize_on_worker(native: &NativeStaticGraph) -> Result<(), String> {
+    let mut state = native.state.lock().map_err(|_| "static graph lock poisoned".to_string())?;
+    state.synchronize().map_err(|e| format!("native static graph sync failed: {e:?}"))
+}
 
 fn prepare_all(client:&ComputeClient<CudaRuntime>,tensors:&[View],nodes:&[NodeSpec],inputs:usize,
     indexing:&super::graph_index::IndexBuffers,reduction_scratch:&mut [Vec<View>])->Vec<PreparedKernel<CudaRuntime>> {

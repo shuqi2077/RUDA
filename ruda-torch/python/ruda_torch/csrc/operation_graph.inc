@@ -13,16 +13,20 @@ class OperationGraphBridge {
   uint64_t stream_=0,kernels_=0;
   size_t inputs_=0;
   uint32_t kind_=0;
+  c10::DeviceIndex device_index_=0;
   std::mutex mutex_;
   uint64_t command(uint32_t op,uint64_t seed=0,uint64_t counter=0) {
+    ScopedDeviceIndex device_scope(device_index_);
     uint64_t result=0;
     check(operation_graph_native(op,&plan_,kind_,nullptr,0,nullptr,0,nullptr,0,seed,counter,&result));
     return result;
   }
   void check_bindings() const {
+    ScopedDeviceIndex device_scope(device_index_);
     TORCH_CHECK(plan_ && stream_command(0)==stream_,"operation graph is closed or its queue changed");
     for(size_t i=0;i<tensors_.size();++i) {
-      const auto& t=tensors_[i];const auto& b=bindings_[i];validate(t.device());
+      const auto& t=tensors_[i];const auto& b=bindings_[i];
+      TORCH_CHECK(resolve_device_index(t.device())==device_index_,"operation graph tensor moved to a different RUDA device");
       TORCH_CHECK(!t.requires_grad() && !t.is_conj() && !t.is_neg(),"operation graph bindings need detached resolved tensors");
       TORCH_CHECK(t.storage().data_ptr().get_deleter()==release && t.storage().data_ptr().get_context()==b.allocation
         && t.data_ptr()==b.address && t.storage_offset()==b.offset && t.scalar_type()==b.dtype
@@ -51,10 +55,13 @@ class OperationGraphBridge {
       : kind>=31 ? integers.size()==2 && integers[1]>=1 && integers[1]<=16
         && tensors.size()==size_t(kind==31 ? integers[1]+3 : 2*integers[1]+4)
       : kind==30 ? tensors.size()==8 : kind==29 ? tensors.size()==6 : kind>=27 ? tensors.size()==(kind==27 ? 3 : 5) : kind==26 ? tensors.size()>=2 && tensors.size()<=3 : kind==25 ? tensors.size()>=3 && tensors.size()<=4 : kind>=23 ? tensors.size()==(kind==23 ? 4 : 6) : kind>=21 ? tensors.size()==(kind==21 ? 3 : 4) : kind==19 ? tensors.size()==2 : kind>=17 ? tensors.size()>=2 && tensors.size()<=3 : kind==16 ? tensors.size()>=2 : tensors.size()==counts[kind]) && integers.size()<=(kind==40 ? 99 : kind==19 ? 19 : kind>=43 ? 15 : 8) && scalars.size()<=4,"invalid operation graph signature");
-    inputs_=kind==44 ? integers[1]+5 : kind==43 ? integers[1]+3 : kind==42 ? integers[1]+4 : kind>=40 ? tensors.size()-1 : kind==39 ? 1 : kind==38 ? integers[1]+3 : kind==37 ? 1 : kind>=35 ? (kind==35 ? 4 : 6) : kind>=33 ? (kind==33 ? 1 : 2) : kind>=31 ? integers[1]+(kind==31 ? 2 : 3) : kind==30 ? 4 : kind==29 ? 3 : kind==24 ? 4 : (kind==20 || kind==26 || kind==27) ? 1 : kind>=16 ? tensors.size()-1 : inputs[kind];stream_=stream_command(0);
+    inputs_=kind==44 ? integers[1]+5 : kind==43 ? integers[1]+3 : kind==42 ? integers[1]+4 : kind>=40 ? tensors.size()-1 : kind==39 ? 1 : kind==38 ? integers[1]+3 : kind==37 ? 1 : kind>=35 ? (kind==35 ? 4 : 6) : kind>=33 ? (kind==33 ? 1 : 2) : kind>=31 ? integers[1]+(kind==31 ? 2 : 3) : kind==30 ? 4 : kind==29 ? 3 : kind==24 ? 4 : (kind==20 || kind==26 || kind==27) ? 1 : kind>=16 ? tensors.size()-1 : inputs[kind];
+    device_index_=resolve_device_index(tensors_[0].device());
+    ScopedDeviceIndex device_scope(device_index_);
+    stream_=stream_command(0);
     for(size_t i=0;i<tensors_.size();++i) {
       const auto& t=tensors_[i];
-      validate(t.device());
+      TORCH_CHECK(resolve_device_index(t.device())==device_index_,"operation graph requires all tensors on the same RUDA device");
       TORCH_CHECK(t.layout()==c10::Layout::Strided && (t.is_contiguous() || (kind==26 && i>=inputs_ && t.is_non_overlapping_and_dense())) && !t.requires_grad()
         && !t.is_conj() && !t.is_neg(),"operation graph requires contiguous detached tensors");
       TORCH_CHECK(t.numel()<=std::numeric_limits<uint32_t>::max(),"operation graph indexing overflow");
@@ -79,6 +86,7 @@ class OperationGraphBridge {
   }
   ~OperationGraphBridge() {
     if(plan_) {
+      ScopedDeviceIndex device_scope(device_index_);
       uint64_t ignored=0;
       if(operation_graph_native(4,&plan_,kind_,nullptr,0,nullptr,0,nullptr,0,0,0,&ignored))
         std::fprintf(stderr,"RUDA operation graph cleanup failed (native resources retained): %s\n",error_native());

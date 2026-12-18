@@ -4,6 +4,7 @@ from threading import RLock
 import torch
 import sys
 from . import _C
+from .device_api import is_valid_ruda_tensor_device, normalize_device_index, query_device_count
 from ._graph_spec import GraphOp, TensorSpec, MATH_BINARY_CODES, MATH_SCALAR_CODES, INDEX_CODES, TRANSFORM_CODES, PREDICATE_CODES, FACTORY_CODES, MASK_CODES, FP8_DTYPES
 from ._graph_opt import prepare_plan
 
@@ -51,10 +52,11 @@ class StaticGraph:
             raise RuntimeError('native static graph API unavailable; rebuild Rust and C++ extensions')
         if not isinstance(inputs,Mapping): raise TypeError('inputs must be a name-to-tensor mapping')
         if type(training) is not bool: raise TypeError('training must be bool')
+        count=query_device_count(_C)
         metadata={}
         for name,t in inputs.items():
             if not isinstance(t,torch.Tensor): raise TypeError('inputs must contain torch.Tensor values')
-            if t.device.type!='ruda' or t.device.index not in (None,0):
+            if not is_valid_ruda_tensor_device(t.device,_C):
                 raise ValueError('StaticGraph accepts native ruda:0 tensors, not CPU/CUDA tensors')
             if t.requires_grad and not training:
                 raise ValueError('StaticGraph is inference-only unless training=True; requires_grad inputs need StaticGraph(training=True)')
@@ -65,8 +67,12 @@ class StaticGraph:
             if not inputs:raise ValueError('a graph without inputs requires an explicit ruda:0 device')
             device=next(iter(inputs.values())).device
         device=torch.device(device)
-        if device.type!='ruda' or device.index not in (None,0):raise ValueError('StaticGraph requires ruda:0')
-        device=torch.device('ruda:0')
+        if not is_valid_ruda_tensor_device(device,_C):raise ValueError('StaticGraph requires ruda:0')
+        dev_idx=normalize_device_index(device,count=count,c_ext=_C)
+        device=torch.device('ruda',dev_idx)
+        for t in inputs.values():
+            if normalize_device_index(t.device,count=count,c_ext=_C)!=dev_idx:
+                raise ValueError('StaticGraph inputs must all reside on the same RUDA device')
         if type(infer_dependencies) is not bool or type(track_completion) is not bool:
             raise TypeError('graph options must be booleans')
         layout_api=int(getattr(sys.modules[__package__],'_graph_layout_available',False))
@@ -84,6 +90,11 @@ class StaticGraph:
                           abs_extremum_api=int(not training and getattr(sys.modules[__package__],'_graph_abs_extremum_available',False)),
                           group_mask_api=int(not training and getattr(sys.modules[__package__],'_graph_group_mask_available',False)))
         layout=plan.layout
+        if any(code in (219,220) for code in layout.words[::3]):
+            if not getattr(sys.modules[__package__],'_graph_tp_available',False):
+                raise RuntimeError('native graph TP all-reduce API 1 required; rebuild Rust and C++ extensions')
+            if training:
+                raise ValueError('TP all-reduce graph nodes are inference-only')
         if any(212<=code<=216 for code in layout.words[::3]):
             if not getattr(sys.modules[__package__],'_graph_transform_available',False):
                 raise RuntimeError('native graph transform API 1 required; rebuild Rust and C++ extensions')
@@ -232,7 +243,7 @@ class StaticGraph:
                 'fused_activations':self._plan.fused_activations,
                 'optimize':self._optimize,'reuse_workspace':self._reuse_workspace,
                 'outputs':tuple(self._layout.names[i] for i in self._layout.output_indices),'tracked_completion':self._track_completion,
-                'base_abi':10,'graph_api':3,'closed':self._closed}
+                'device':str(self._device),'base_abi':10,'graph_api':3,'closed':self._closed}
 
     def close(self):
         with self._replay_lock:

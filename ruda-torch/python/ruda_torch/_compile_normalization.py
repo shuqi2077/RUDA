@@ -36,7 +36,10 @@ def _contract(node):
     if set(args)!=set(names):return None
     source=_value(args['input']);shape=args['normalized_shape'];outputs=node.meta.get('val')
     if node.target==_PUBLIC:outputs=(outputs,None,None)
-    if not isinstance(source,FakeTensor) or source.device.type!='ruda' or source.device.index not in (None,0):return None
+    from .device_api import is_valid_ruda_tensor_device
+    pkg=sys.modules.get(__package__ or '')
+    c_ext=getattr(pkg,'_C',None) if pkg is not None else None
+    if not isinstance(source,FakeTensor) or not is_valid_ruda_tensor_device(source.device,c_ext):return None
     if source.dtype not in _FLOATS or source.layout!=torch.strided or source.is_conj() or source.is_neg():return None
     if not 1<=source.ndim<=8 or any(type(d) is not int or d<=0 for d in source.shape) or source.numel()>2**32-1:return None
     if not isinstance(shape,(tuple,list)) or not 1<=len(shape)<=source.ndim or any(type(d) is not int or d<=0 for d in shape):return None

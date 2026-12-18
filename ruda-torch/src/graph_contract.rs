@@ -124,6 +124,37 @@ pub fn validate(tensors: &[TensorSpec<'_>], nodes: &[NodeSpec], inputs: usize) -
             return Err("nonfloating graph tensors require a storage/layout/indexing operation".into());
         }
         match n.op {
+            219 | 220 => {
+                if n.b as usize >= out_index || a.dtype > 2 || a.shape.contains(&0)
+                    || !n.scalar.is_finite() || n.scalar < 0.0 || n.scalar.fract() != 0.0 {
+                    return Err("invalid TP all-reduce graph input or slot encoding".into());
+                }
+                let comm_idx = if n.op == 219 {
+                    if n.scalar >= 32768.0 {
+                        return Err("TP all-reduce slot out of range".into());
+                    }
+                    n.b as usize
+                } else {
+                    if n.scalar >= 16777216.0 {
+                        return Err("TP residual all-reduce encoding out of range".into());
+                    }
+                    let residual = &tensors[n.b as usize];
+                    if residual.shape != a.shape || residual.dtype != a.dtype {
+                        return Err("TP residual all-reduce operand shape/dtype mismatch".into());
+                    }
+                    let code = n.scalar as u32;
+                    let c_idx = (code & 511) as usize;
+                    let slot = code >> 9;
+                    if c_idx >= out_index || slot >= 32768 {
+                        return Err("TP residual all-reduce comm/slot out of range".into());
+                    }
+                    c_idx
+                };
+                let comm = &tensors[comm_idx];
+                if comm.dtype != 4 || comm.shape != [24] {
+                    return Err("TP all-reduce requires a 24-word int64 communicator descriptor".into());
+                }
+            }
             218 => {
                 if n.b as usize>=out_index || !matches!(a.dtype,0..=2|12|13|15) || out.dtype!=0
                     || a.shape.len()!=2 || a.shape.contains(&0) || !n.scalar.is_finite()

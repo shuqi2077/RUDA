@@ -463,7 +463,28 @@ if _graph_available and hasattr(_native,'ruda_torch_graph_transform_api_version'
     _native.ruda_torch_graph_transform_api_version.restype = ctypes.c_uint32
     _graph_transform_available = (_native.ruda_torch_graph_transform_api_version()==1
                                 and getattr(_C,'graph_transform_api_version',0)==1)
+_graph_tp_available = False
+if _graph_available and hasattr(_native,'ruda_torch_graph_tp_api_version'):
+    _native.ruda_torch_graph_tp_api_version.restype = ctypes.c_uint32
+    _graph_tp_available = (_native.ruda_torch_graph_tp_api_version()==1
+                           and getattr(_C,'graph_tp_api_version',0)==1)
+_tp_graph_runner_available = False
+if (_graph_tp_available and hasattr(_native,'ruda_torch_tp_graph_api_version')
+        and hasattr(_C,'initialize_tp_graph')):
+    _native.ruda_torch_tp_graph_api_version.restype = ctypes.c_uint32
+    if _native.ruda_torch_tp_graph_api_version()==1 and getattr(_C,'tp_graph_api_version',0)==1:
+        _C.initialize_tp_graph(
+            ctypes.cast(_native.ruda_torch_tp_channel,ctypes.c_void_p).value,
+            ctypes.cast(_native.ruda_torch_tp_runner,ctypes.c_void_p).value,
+        )
+        _tp_graph_runner_available = True
 from ._graph import StaticGraph, GraphOp
+from .tp_static_graph import (
+    TpGraphCommunicator,
+    MultiDeviceStaticGraph,
+    TensorParallelLayerWeights,
+    TensorParallelDecodeGraph,
+)
 _graph_index_available = False
 if _graph_available and hasattr(_native,'ruda_torch_graph_index_api_version'):
     _native.ruda_torch_graph_index_api_version.restype = ctypes.c_uint32

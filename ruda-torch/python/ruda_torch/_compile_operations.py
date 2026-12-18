@@ -400,8 +400,11 @@ def _describe(kind,args,tensor_core):
                 torch.float16,torch.bfloat16,torch.float32,torch.float64,torch.float8_e4m3fn,torch.float8_e5m2):raise ValueError('unsupported native cat dtype')
         inputs=list(tensors);integers=(axis,);scalars=();outputs=[(tuple(shape),reference.dtype)]
     if 4<=kind<=8 and math.prod(outputs[0][0])==0:raise ValueError('empty quantized operation graph output')
+    from .device_api import is_valid_ruda_tensor_device
+    pkg=sys.modules.get(__package__ or '')
+    c_ext=getattr(pkg,'_C',None) if pkg is not None else None
     if any(not isinstance(t,torch.Tensor) for t in inputs):raise ValueError('operation graph inputs must be tensors')
-    if q.device.type!='ruda' or q.device.index not in (None,0):raise ValueError('operation graph requires ruda:0')
+    if not is_valid_ruda_tensor_device(q.device,c_ext):raise ValueError('operation graph requires ruda:0')
     for i,t in enumerate(inputs):
         if kind==2 and i==3:continue
         if t.device!=q.device or t.layout!=torch.strided or t.is_conj() or t.is_neg():raise ValueError('operation graph input device/layout differs')
@@ -479,7 +482,7 @@ class OperationRegion(torch.nn.Module):
                     return owned[0] if args[1]==2 else owned
                 return result
             from . import _C
-            key=(_stream_id(),torch.is_inference_mode_enabled(),
+            key=(_stream_id(inputs[0].device),torch.is_inference_mode_enabled(),
                  tuple((_shape(t),t.dtype,t.device) for t in inputs),tuple(specs),integers,scalars,score_shape)
             if self.kind==26:key=(*key,extra['output_strides'])
             borrowed=_weight_bindings(self.kind,inputs,integers)

@@ -194,7 +194,9 @@ def _model_forward(self, input_ids=None, attention_mask=None, position_ids=None,
                 tensors.extend([layer.input_layernorm.weight,layer.post_attention_layernorm.weight,
                     qkv,bias,layer.self_attn.o_proj.weight,gate_up,layer.mlp.down_proj.weight,
                     cache.key_storage,cache.value_storage])
-            key = (_initialize_native().stream_command(0),tuple(
+            from ._streams import current_stream
+            _initialize_native()
+            key = (current_stream(candidate.device).stream_id,tuple(
                 (t.data_ptr(),tuple(t.shape),t._version if i<3 or (i-3)%9<7 else None) for i,t in enumerate(tensors)))
             if (past_key_values._ruda_graph_key != key or past_key_values._ruda_graph_length != length):
                 past_key_values.close_graph()

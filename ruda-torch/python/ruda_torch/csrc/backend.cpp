@@ -718,6 +718,7 @@ class PagedPlanBridge {
 };
 
 #include "static_graph.inc"
+#include "tp_graph.inc"
 #include "operation_graph.inc"
 #include "qwen_graph.inc"
 #include "collective_program.inc"
@@ -1400,7 +1401,98 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     .def("wait_completion",&StaticGraphBridge::wait_completion,pybind11::call_guard<pybind11::gil_scoped_release>())
     .def("close",&StaticGraphBridge::close,pybind11::call_guard<pybind11::gil_scoped_release>())
     .def_property_readonly("edge_count",&StaticGraphBridge::edge_count)
-    .def_property_readonly("stream_id",&StaticGraphBridge::stream_id);
+    .def_property_readonly("stream_id",&StaticGraphBridge::stream_id)
+    .def_property_readonly("device_index",[](const StaticGraphBridge& g){return static_cast<int64_t>(g.device_index());});
+  m.attr("graph_tp_api_version") = 1;
+  m.attr("tp_graph_api_version") = 1;
+  m.def("initialize_tp_graph", [](uintptr_t channel_fn, uintptr_t runner_fn) {
+    TORCH_CHECK(allocate_native && channel_fn && runner_fn && !tp_channel_native && !tp_runner_native,
+                "invalid or repeated TP graph initialization");
+    tp_channel_native = reinterpret_cast<TpChannelCommand>(channel_fn);
+    tp_runner_native = reinterpret_cast<TpRunnerCommand>(runner_fn);
+  });
+  pybind11::class_<TpRunnerBridge, std::shared_ptr<TpRunnerBridge>>(m, "NativeTpRunner")
+    .def(pybind11::init<const std::vector<std::shared_ptr<StaticGraphBridge>>&>())
+    .def("run", &TpRunnerBridge::run, pybind11::arg("eager") = false, pybind11::call_guard<pybind11::gil_scoped_release>())
+    .def("synchronize", &TpRunnerBridge::synchronize, pybind11::call_guard<pybind11::gil_scoped_release>())
+    .def("close", &TpRunnerBridge::close, pybind11::call_guard<pybind11::gil_scoped_release>())
+    .def_property_readonly("world_size", &TpRunnerBridge::world_size);
+  m.def("tp_create_in_process_channels", [](const std::vector<int64_t>& devices, int64_t max_elements,
+                                            int64_t num_slots, uint64_t spin_limit) {
+    TORCH_CHECK(tp_channel_native, "RUDA TP channel API 1 is not initialized");
+    TORCH_CHECK(!devices.empty() && devices.size() <= 8, "TP group requires 1..=8 RUDA devices");
+    TORCH_CHECK(max_elements > 0 && num_slots >= 1 && num_slots <= 32768, "invalid TP channel capacity/slots");
+    std::vector<uint32_t> ordinals;
+    ordinals.reserve(devices.size());
+    for (int64_t d : devices) {
+      const auto idx = resolve_device_index(c10::Device(c10::DeviceType::PrivateUse1, static_cast<c10::DeviceIndex>(d)));
+      ordinals.push_back(static_cast<uint32_t>(idx));
+    }
+    std::vector<void*> handles(ordinals.size(), nullptr);
+    std::vector<uint64_t> words(ordinals.size() * 24, 0);
+    uint64_t p2p_status = 0;
+    {
+      pybind11::gil_scoped_release release_gil;
+      check(tp_channel_native(0, static_cast<uint32_t>(ordinals.size()), 0, ordinals.data(),
+                              static_cast<size_t>(max_elements), static_cast<size_t>(num_slots),
+                              spin_limit, nullptr, nullptr, handles.data(), words.data(), &p2p_status));
+    }
+    std::vector<uintptr_t> raw_handles;
+    std::vector<at::Tensor> comm_tensors;
+    raw_handles.reserve(ordinals.size());
+    comm_tensors.reserve(ordinals.size());
+    for (size_t r = 0; r < ordinals.size(); ++r) {
+      raw_handles.push_back(reinterpret_cast<uintptr_t>(handles[r]));
+      comm_tensors.push_back(upload_tp_comm_words(static_cast<c10::DeviceIndex>(ordinals[r]), &words[r * 24]));
+    }
+    return pybind11::make_tuple(raw_handles, comm_tensors, p2p_status != 0);
+  });
+  m.def("tp_create_ipc_channel", [](int64_t world_size, int64_t rank, int64_t device,
+                                    int64_t max_elements, int64_t num_slots, uint64_t spin_limit) {
+    TORCH_CHECK(tp_channel_native, "RUDA TP channel API 1 is not initialized");
+    TORCH_CHECK(world_size >= 1 && world_size <= 8 && rank >= 0 && rank < world_size, "invalid TP IPC rank/world");
+    TORCH_CHECK(max_elements > 0 && num_slots >= 1 && num_slots <= 32768, "invalid TP channel capacity/slots");
+    const auto idx = resolve_device_index(c10::Device(c10::DeviceType::PrivateUse1, static_cast<c10::DeviceIndex>(device)));
+    uint32_t ordinal = static_cast<uint32_t>(idx);
+    void* handle = nullptr;
+    uint8_t ticket[128] = {0};
+    {
+      pybind11::gil_scoped_release release_gil;
+      check(tp_channel_native(1, static_cast<uint32_t>(world_size), static_cast<uint32_t>(rank),
+                              &ordinal, static_cast<size_t>(max_elements), static_cast<size_t>(num_slots),
+                              spin_limit, nullptr, ticket, &handle, nullptr, nullptr));
+    }
+    return pybind11::make_tuple(reinterpret_cast<uintptr_t>(handle),
+                                pybind11::bytes(reinterpret_cast<const char*>(ticket), 128));
+  });
+  m.def("tp_connect_ipc_channel", [](uintptr_t raw_handle, int64_t world_size, int64_t device, pybind11::bytes all_tickets) {
+    TORCH_CHECK(tp_channel_native && raw_handle, "RUDA TP IPC channel handle is invalid");
+    std::string buf = all_tickets;
+    TORCH_CHECK(world_size >= 1 && world_size <= 8 && buf.size() == static_cast<size_t>(world_size) * 128,
+                "TP IPC ticket buffer must contain 128 bytes per rank");
+    const auto idx = resolve_device_index(c10::Device(c10::DeviceType::PrivateUse1, static_cast<c10::DeviceIndex>(device)));
+    void* handle = reinterpret_cast<void*>(raw_handle);
+    uint64_t words[24] = {0};
+    uint64_t status_out = 0;
+    {
+      pybind11::gil_scoped_release release_gil;
+      check(tp_channel_native(2, static_cast<uint32_t>(world_size), 0, nullptr, 0, 0, 0,
+                              reinterpret_cast<const uint8_t*>(buf.data()), nullptr, &handle, words, &status_out));
+    }
+    return upload_tp_comm_words(idx, words);
+  });
+  m.def("tp_reset_channel", [](uintptr_t raw_handle) {
+    TORCH_CHECK(tp_channel_native && raw_handle, "RUDA TP channel handle is invalid");
+    void* handle = reinterpret_cast<void*>(raw_handle);
+    pybind11::gil_scoped_release release_gil;
+    check(tp_channel_native(3, 0, 0, nullptr, 0, 0, 0, nullptr, nullptr, &handle, nullptr, nullptr));
+  });
+  m.def("tp_destroy_channel", [](uintptr_t raw_handle) {
+    if (!tp_channel_native || !raw_handle) return;
+    void* handle = reinterpret_cast<void*>(raw_handle);
+    pybind11::gil_scoped_release release_gil;
+    check(tp_channel_native(4, 0, 0, nullptr, 0, 0, 0, nullptr, nullptr, &handle, nullptr, nullptr));
+  });
   m.def("stream_command",stream_command,pybind11::arg("op"),pybind11::arg("stream")=0,
         pybind11::arg("object")=0,pybind11::arg("flags")=0);
   m.def("record_stream",[](const at::Tensor& t,uint64_t id){Argument a(t);stream_command(12,id,reinterpret_cast<uintptr_t>(a.desc.allocation));});
