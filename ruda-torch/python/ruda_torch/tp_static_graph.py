@@ -219,7 +219,9 @@ class TpGraphCommunicator:
                 if handle and c_ext is not None:
                     c_ext.tp_reset_channel(handle)
             for tensor in self._comm_tensors:
-                tensor[6] = 0
+                host_words = tensor.cpu()
+                host_words[6] = 0
+                tensor.copy_(host_words)
 
     def close(self) -> None:
         c_ext = _get_c_ext()
@@ -827,10 +829,10 @@ class TensorParallelDecodeGraph:
             for rank, dev_idx in enumerate(communicator.devices):
                 dev = torch.device("ruda", dev_idx)
                 bindings: dict[str, torch.Tensor] = {
-                    "hidden": torch.zeros((tokens, hidden_size), dtype=dtype, device=dev),
-                    "cos": torch.ones((1, 1, seq_len, head_dim), dtype=dtype, device=dev),
-                    "sin": torch.zeros((1, 1, seq_len, head_dim), dtype=dtype, device=dev),
-                    "attn_mask": torch.zeros((1, seq_len, total_len), dtype=dtype, device=dev),
+                    "hidden": torch.zeros((tokens, hidden_size), dtype=dtype).to(device=dev),
+                    "cos": torch.ones((1, 1, seq_len, head_dim), dtype=dtype).to(device=dev),
+                    "sin": torch.zeros((1, 1, seq_len, head_dim), dtype=dtype).to(device=dev),
+                    "attn_mask": torch.zeros((1, seq_len, total_len), dtype=dtype).to(device=dev),
                     "comm": communicator.comm_tensor(rank),
                 }
                 for l_idx, layer in enumerate(layers):
@@ -848,11 +850,11 @@ class TensorParallelDecodeGraph:
                         bindings[f"{p}_{key}"] = val
                     if cache_len > 0:
                         bindings[f"{p}_k_cache"] = torch.zeros(
-                            (batch_size, local_kv_heads, cache_len, head_dim), dtype=dtype, device=dev
-                        )
+                            (batch_size, local_kv_heads, cache_len, head_dim), dtype=dtype
+                        ).to(device=dev)
                         bindings[f"{p}_v_cache"] = torch.zeros(
-                            (batch_size, local_kv_heads, cache_len, head_dim), dtype=dtype, device=dev
-                        )
+                            (batch_size, local_kv_heads, cache_len, head_dim), dtype=dtype
+                        ).to(device=dev)
                 if final_norm_weight is not None:
                     bindings["final_norm"] = final_norm_weight.detach().contiguous().to(device=dev)
                 if lm_head_weight is not None:
@@ -885,22 +887,22 @@ class TensorParallelDecodeGraph:
         eager: bool = False,
     ) -> torch.Tensor:
         """Update fixed input buffers across TP ranks and replay the full-model CUDA Graph."""
-        flat_hidden = hidden.reshape(self.batch_size * self.seq_len, self.hidden_size)
+        flat_hidden = hidden.reshape(self.batch_size * self.seq_len, self.hidden_size).contiguous()
         world = self.engine.world_size
         for rank, bindings in enumerate(self._rank_inputs):
             bindings["hidden"].copy_(flat_hidden)
             if cos is not None:
-                bindings["cos"].copy_(cos.reshape(1, 1, self.seq_len, self.head_dim))
+                bindings["cos"].copy_(cos.reshape(1, 1, self.seq_len, self.head_dim).contiguous())
             if sin is not None:
-                bindings["sin"].copy_(sin.reshape(1, 1, self.seq_len, self.head_dim))
+                bindings["sin"].copy_(sin.reshape(1, self.seq_len, self.head_dim).reshape(1, 1, self.seq_len, self.head_dim).contiguous())
             if attn_mask is not None:
-                bindings["attn_mask"].copy_(attn_mask.reshape(1, self.seq_len, self.cache_len + self.seq_len))
+                bindings["attn_mask"].copy_(attn_mask.reshape(1, self.seq_len, self.cache_len + self.seq_len).contiguous())
             if self.cache_len > 0 and k_caches is not None and v_caches is not None:
                 kv_rank = rank if self.num_kv_heads >= world else (rank // (world // self.num_kv_heads))
                 kv_offset = kv_rank * self.local_kv_heads
                 for l_idx, (kc, vc) in enumerate(zip(k_caches, v_caches, strict=True)):
-                    bindings[f"l{l_idx}_k_cache"].copy_(kc[:, kv_offset : kv_offset + self.local_kv_heads])
-                    bindings[f"l{l_idx}_v_cache"].copy_(vc[:, kv_offset : kv_offset + self.local_kv_heads])
+                    bindings[f"l{l_idx}_k_cache"].copy_(kc[:, kv_offset : kv_offset + self.local_kv_heads].contiguous())
+                    bindings[f"l{l_idx}_v_cache"].copy_(vc[:, kv_offset : kv_offset + self.local_kv_heads].contiguous())
 
         outputs = self.engine.run_eager() if eager else self.engine.replay()
         out0 = outputs[0][self.output_name]
