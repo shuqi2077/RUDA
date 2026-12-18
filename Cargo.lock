@@ -8681,7 +8681,7 @@ dependencies = [
 
 [[package]]
 name = "ruda-store"
-version = "0.21.79"
+version = "0.21.80"
 dependencies = [
  "byteorder",
  "bytes",
