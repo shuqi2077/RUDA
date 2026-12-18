@@ -34,7 +34,7 @@ version = "0.16"
 
 [dependencies.ruda-fusion]
 path = "../../ruda-fusion"
-version = "0.21.95"
+version = "0.21.96"
 default-features = false
 features = ["std"]
 optional = true
