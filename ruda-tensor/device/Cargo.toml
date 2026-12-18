@@ -99,7 +99,7 @@ features = ["std", "tensor"]
 [dependencies.rusparse]
 package = "ruSPARSE"
 path = "../../ruSPARSE"
-version = "0.3.2"
+version = "0.3.3"
 default-features = false
 features = ["tensor", "serde"]
 optional = true
