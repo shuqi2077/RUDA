@@ -125,7 +125,7 @@ invalid_html_tags = "deny"
 
 [dependencies.rusolver]
 path = "../ruSOLVER"
-version = "0.3.2"
+version = "0.3.3"
 package = "ruda-solver"
 optional = true
 default-features = false
