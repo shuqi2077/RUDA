@@ -61,7 +61,7 @@ version = "1.16.1"
 
 [dependencies.ruda-hip-sys]
 path = "../../ruda-hip-sys"
-version = "=7.14.6085000"
+version = "=7.14.6085001"
 
 [dependencies.derive-new]
 version = "0.7.0"

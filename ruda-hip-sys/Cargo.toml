@@ -13,7 +13,7 @@
 edition = "2021"
 rust-version = "1.81"
 name = "ruda-hip-sys"
-version = "7.14.6085000"
+version = "7.14.6085001"
 authors = ["Tracel Technologies Inc."]
 build = "build.rs"
 autolib = false

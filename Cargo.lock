@@ -8371,7 +8371,7 @@ dependencies = [
 
 [[package]]
 name = "ruda-hip-sys"
-version = "7.14.6085000"
+version = "7.14.6085001"
 dependencies = [
  "libc",
  "regex",
