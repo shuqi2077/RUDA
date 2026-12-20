@@ -8894,7 +8894,7 @@ dependencies = [
 
 [[package]]
 name = "ruda-tensor-rocm"
-version = "0.21.96"
+version = "0.21.97"
 dependencies = [
  "ruda-core",
  "ruda-driver-hip",
