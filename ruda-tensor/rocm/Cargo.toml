@@ -52,7 +52,7 @@ optional = true
 
 [dependencies.ruda-driver-hip]
 path = "../../ruda-driver/hip"
-version = "0.3.2"
+version = "0.3.4"
 default-features = false
 
 [dependencies.ruda-kernel]
