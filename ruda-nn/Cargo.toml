@@ -70,7 +70,7 @@ default-features = false
 
 [dependencies.ruda-tensor-wgpu]
 path = "../ruda-tensor/wgpu"
-version = "0.21.96"
+version = "0.21.97"
 optional = true
 default-features = false
 
