@@ -8546,7 +8546,7 @@ dependencies = [
 
 [[package]]
 name = "ruda-model-macros"
-version = "0.21.2"
+version = "0.21.3"
 dependencies = [
  "ruda-model-codegen",
  "syn 2.0.119",
