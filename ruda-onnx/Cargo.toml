@@ -17,7 +17,7 @@ ruda-tensor = { version = "0.21.98", path = "../ruda-tensor", features = ["api-s
 ruda-tensor-host = { version = "0.21.95", path = "../ruda-tensor/host" }
 ruda-model = { version = "0.21.82", path = "../ruda-model", default-features = false, features = ["std"] }
 ruda-nn = { version = "0.21.91", path = "../ruda-nn", default-features = false, features = ["std"] }
-ruda-store = { version = "0.21.80", path = "../ruda-store", default-features = false, features = ["std", "rudapack"] }
+ruda-store = { version = "0.21.81", path = "../ruda-store", default-features = false, features = ["std", "rudapack"] }
 clap = { version = "4.5", features = ["derive"] }
 derive-new = "0.7"
 log = "0.4"
