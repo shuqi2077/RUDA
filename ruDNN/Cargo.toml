@@ -116,7 +116,7 @@ optional = true
 [dependencies.ruprim]
 package = "ruPRIM"
 path = "../ruPRIM"
-version = "0.3.3"
+version = "0.3.4"
 default-features = false
 optional = true
 
