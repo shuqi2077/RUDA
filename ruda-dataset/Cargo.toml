@@ -101,7 +101,7 @@ path = "examples/speech_commands.rs"
 
 [dependencies.ruda-io]
 path = "../ruda-io"
-version = "0.21.0"
+version = "0.21.4"
 features = ["std", "network"]
 optional = true
 default-features = false

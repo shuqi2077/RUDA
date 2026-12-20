@@ -173,7 +173,7 @@ default-features = false
 
 [dependencies.ruda-io]
 path = "../ruda-io"
-version = "0.21.0"
+version = "0.21.4"
 default-features = false
 optional = true
 features = [ "network",]
