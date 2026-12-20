@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Benchmark-only decomposed baseline: 4 kernels (5 with AMSGrad), not an estimate
 //! of existing high-level AdamW which may already be fused by another backend.
 use ruda_core::tensor::DType;

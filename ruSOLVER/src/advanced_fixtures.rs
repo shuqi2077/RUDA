@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 // Independently generated SciPy references; Rust tests still need execution.
 use super::*;
 #[test]fn external_svd_fixture_0(){

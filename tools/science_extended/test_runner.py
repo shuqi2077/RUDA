@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 """Tests for evidence plumbing, not Rust/backend execution."""
 import importlib.util,json,os,subprocess,sys,tempfile,unittest
 from pathlib import Path

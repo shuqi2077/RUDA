@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Row-partitioned HOST FP64 preconditioned CG. Matrix rows stay partitioned;
 //! search vectors are all-gathered, scalars globally reduced. No device/RDMA claim.
 use crate::{SolverError,CgOptions,IterativeStatus};

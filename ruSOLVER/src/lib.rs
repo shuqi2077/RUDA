@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Numerical linear algebra with explicit execution and failure contracts.
 //!
 //! Default: dependency-free, synchronous host FP64. No GPU tensor is implicitly

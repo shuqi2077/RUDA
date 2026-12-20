@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Sign-change event location on accepted steps, with cubic Hermite interpolation
 //! from endpoint states/derivatives. Root tolerance is NOT an ODE accuracy bound.
 //! Tangencies and multiple roots within one step may be missed; bound max_step.

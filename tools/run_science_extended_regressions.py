@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 """Verify extended science APIs; tool absence is BLOCKED, never a passing test.
 
 No auto-install, no implicit GPU fallback, bounded subprocesses and separate

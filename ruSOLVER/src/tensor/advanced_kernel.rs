@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! One-thread-per-system FP32 baselines. No host numerical fallback, barriers,
 //! dynamic local allocation, or unsupported GPU f64 assumptions.
 use ruda_kernel::dsl as kernel_dsl;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Explicit baseline for prevalidated benchmark fixtures, NOT a public optimizer.
 //! Same statistics/FP32 clip decision, but materializes one F32 gradient buffer
 //! and launches a separate unscale+clip kernel before the original AdamW path.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Requires a real fixed-warp32 device; an unsupported device is a failure, not a skip.
 #[path="warp_common/mod.rs"]mod common;
 use common::*;

@@ -2,7 +2,7 @@
 name = "ruintegrate"
 version.workspace = true
 edition.workspace = true
-license = "Apache-2.0"
+license-file = "LICENSE"
 description = "Host FP64 finite/infinite quadrature, RK45/BDF1 ODEs and event location"
 repository = "https://github.com/shuqi2077/RUDA"
 

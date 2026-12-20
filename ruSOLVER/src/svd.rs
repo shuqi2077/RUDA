@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Thin real SVD by scaled one-sided cyclic Jacobi rotations. No A^T A is formed.
 use crate::{Matrix, MatrixView, SolverError, Tolerance};
 use crate::numerics::{checked, norm_iter, sum_iter, zeros};

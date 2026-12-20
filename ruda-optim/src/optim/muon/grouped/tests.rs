@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 use super::*;
 use crate::{MuonMatrixLayout, MuonMomentumMode, TestAutodiffBackend, TestBackend};
 use ruda_model::{module::Module, record::FullPrecisionSettings, tensor::backend::Backend};

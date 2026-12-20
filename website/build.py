@@ -216,6 +216,13 @@ cd RUDA</code></pre><p>{t['installNote']}</p></div></section>
         self.files["404.html"] = self.shell("en", t["notFound"], f'<main id="main" class="search-main"><p class="eyebrow">404</p><h1>{t["notFound"]}</h1><p>{t["notFoundText"]}</p><a class="button primary" href="{self.url()}">{t["home"]} →</a></main>', self.url("404.html"))
         urls = [self.url()] + [self.url(f"{l}/") for l in COPY] + [p["route"] for p in self.pages.values()]
         self.files["sitemap.xml"] = '<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + "".join(f"<url><loc>{ORIGIN}{esc(url)}</loc></url>" for url in urls) + '</urlset>'
+        self.files["robots.txt"] = (
+            "User-agent: ClaudeBot\nDisallow: /\n\n"
+            "User-agent: Claude-Web\nDisallow: /\n\n"
+            "User-agent: Claude-User\nDisallow: /\n\n"
+            "User-agent: Claude-SearchBot\nDisallow: /\n\n"
+            "User-agent: anthropic-ai\nDisallow: /\n"
+        )
         self.files[".nojekyll"] = ""
         self.files["assets/highlight.css"] = HtmlFormatter(style="github-dark").get_style_defs(".codehilite")
 

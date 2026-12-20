@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Adaptive backward Euler (BDF1), Newton solves, optional analytic Jacobian.
 //! Step doubling uses TWO half steps as the accepted solution (no extrapolation,
 //! preserving backward Euler damping). First-order and expensive but L-stable.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! CPU oracle, called explicitly. The device implementation never dispatches here.
 //!
 //! Arithmetic is evaluated in FP64 and persistent state is rounded to FP32 after

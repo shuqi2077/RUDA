@@ -2,7 +2,7 @@
 name = "ruda-solver"
 version.workspace = true
 edition.workspace = true
-license = "Apache-2.0"
+license-file = "LICENSE"
 description = "Explicit scientific solvers: real/complex/sparse host algebra and opt-in small batched device kernels"
 repository = "https://github.com/shuqi2077/RUDA"
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Explicit hardware tests. Never silently skipped if the requested CUDA backend fails.
 #[path = "fused_adamw/common.rs"]
 mod common;

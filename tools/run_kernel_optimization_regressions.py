@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 """Scoped kernel optimization verification. No automatic installations or claimed speedup.
 
 Python oracle != Rust build != CUDA execution != measured benchmark.

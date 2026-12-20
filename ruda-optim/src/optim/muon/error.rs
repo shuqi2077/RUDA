@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 use core::fmt;
 
 /// Configuration, metadata or explicit parameter-group error for Muon.

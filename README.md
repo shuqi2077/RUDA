@@ -1,6 +1,7 @@
 # Ruda — Rust High-Performance Computing
 
 ![Rust](https://img.shields.io/badge/Rust-2024_Edition-orange?logo=rust&logoColor=white)
+[![License: ApacheNC-2.0](https://img.shields.io/badge/License-ApacheNC--2.0-red.svg)](https://github.com/shuqi2077/RUDA/blob/main/LICENSE)
 ![Language](https://img.shields.io/github/languages/top/shuqi2077/RUDA)
 ![Forks](https://img.shields.io/github/forks/shuqi2077/RUDA?style=flat)
 ![Issues](https://img.shields.io/github/issues/shuqi2077/RUDA)
@@ -159,4 +160,4 @@ If you care about Rust, GPU kernels, compilers, or high-performance computing, j
 
 [Third-party notices](https://github.com/shuqi2077/RUDA/blob/main/THIRD_PARTY_NOTICES.md)
 
-Original Ruda software code that the project has the right to license is available under the [Apache License 2.0](https://github.com/shuqi2077/RUDA/blob/main/LICENSE). Third-party files remain under their original licenses; the root license does not override the `MIT OR Apache-2.0` declarations in migrated components.
+Original Ruda software code that the project has the right to license is available under the [Apache 2.0 + NO CLAUDE License (ApacheNC-2.0)](https://github.com/shuqi2077/RUDA/blob/main/LICENSE). Third-party files remain under their original licenses; the root license does not override the `MIT OR Apache-2.0` declarations in migrated components.

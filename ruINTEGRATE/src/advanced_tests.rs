@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 use super::*;
 #[test]fn improper_exponential_gaussian_and_cauchy(){
     let q=integrate_infinite(|x|Ok((-x).exp()),InfiniteInterval::Above(0.),Default::default()).unwrap();assert!(q.converged());assert!((q.integral-1.).abs()<1e-8);

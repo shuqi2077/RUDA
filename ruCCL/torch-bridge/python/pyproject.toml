@@ -7,6 +7,7 @@ name = "ruccl-bridge"
 version = "0.1.0"
 requires-python = ">=3.10"
 description = "Native ruCCL ROCm, Metal and Vulkan buffer bindings"
+license = {text = "LicenseRef-ApacheNC-2.0"}
 
 [project.optional-dependencies]
 torch = ["torch"]

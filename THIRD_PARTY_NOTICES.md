@@ -561,7 +561,7 @@ The Muon implementation in ruda-optim already exists in the supplied baseline an
 retains its original RUDA/Burn-derived provenance and package license. This patch
 adds explicit parameter routing, validation, numerical options and tests; it does
 not relabel the existing optimizer as a newly invented algorithm. New files carry
-an Apache-2.0 SPDX identifier. No upstream Python source file is bundled.
+a LicenseRef-ApacheNC-2.0 SPDX identifier. No upstream Python source file is bundled.
 
 Algorithm references: Keller Jordan et al., Muon (https://github.com/KellerJordan/Muon),
 and PyTorch's fixed v2.9 implementation
@@ -585,7 +585,7 @@ kernels, plus `ruINTEGRATE` stiff/events/improper-integral sources are independe
 Rust implementations of standard mathematical methods. They are not copies of
 LAPACK, SuperLU, SciPy, GSL or PyTorch implementation source. Existing RUDA graph,
 Host backend, compiler and ruCCL integration retain their original provenance.
-New sources use Apache-2.0 SPDX identifiers; existing notices are not removed.
+New sources use LicenseRef-ApacheNC-2.0 SPDX identifiers; existing notices are not removed.
 
 Method/behavior references:
 - LAPACK one-sided Jacobi SVD, DGESVJ: https://www.netlib.org/lapack/explore-html/d9/deb/group__gesvj.html

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 // Independent scalar FP64 test oracle. Not a runtime/device fallback.
 #![allow(dead_code)]
 

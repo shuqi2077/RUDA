@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 """Run scoped Muon checks. Missing tools are BLOCKED; no auto-installation."""
 from __future__ import annotations
 import argparse

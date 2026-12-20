@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 use super::*;
 fn matrix(rows: usize, cols: usize, data: &[f64])->Matrix{
     Matrix::new(rows, cols, data.to_vec()).unwrap()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 """FP32 algorithm/layout models, NOT execution of the Rust or GPU kernels.
 
 Compare serial vs staged warp ownership and independent NumPy/SciPy FP64.

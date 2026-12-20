@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Low-level in-place storage kernels for native framework adaptors.
 //!
 //! Unlike `adamw_step`, these preserve externally owned parameter/state addresses.

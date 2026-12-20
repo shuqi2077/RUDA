@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Host complex FP64 LU, Hermitian Cholesky and thin Householder QR.
 //! Each component is f64 (128 storage bits per complex value); not CUDA Complex64.
 use crate::{SolverError,Tolerance};

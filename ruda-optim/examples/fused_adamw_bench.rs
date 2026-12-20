@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Synchronized CUDA A/B experiment, not a pre-recorded speed claim.
 #[path = "fused_adamw/staged.rs"]
 mod staged;

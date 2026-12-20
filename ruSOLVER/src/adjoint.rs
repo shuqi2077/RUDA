@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Real FP64 reverse-mode primitives. These differentiate the mathematical
 //! operation, NOT iterations/pivot choices. No finite differences in production.
 //! See ruda-autodiff's opt-in `solver-host` module for actual graph integration.

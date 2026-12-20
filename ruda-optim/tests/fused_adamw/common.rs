@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 use ruda_core::{future::block_on, tensor::{DType, Shape, data::TensorData}};
 use ruda_driver_cuda::{CudaDevice, CudaRuntime};
 use ruda_kernel::{dsl::Runtime, tensor::{RudaTensor, transfer::from_data, readback::into_data_sync}};

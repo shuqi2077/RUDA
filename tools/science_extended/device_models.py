@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 """FP32 recurrence models, NOT GPU execution or a compiler correctness proof."""
 import numpy as np
 F=np.float32

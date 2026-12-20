@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 use super::*;
 fn accurate()->QuadratureOptions{
     QuadratureOptions{

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 use ruintegrate::*;
 fn main()->Result<(),Box<dyn std::error::Error>>{
     let q=integrate_infinite(|x|Ok((-x*x).exp()),InfiniteInterval::WholeLine{split:0.},Default::default())?;

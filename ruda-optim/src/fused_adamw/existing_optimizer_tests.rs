@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 use super::{AdamWOptions, StepControl, reference::adamw_reference};
 use crate::{AdamWConfig, SimpleOptimizer};
 use ruda_model::tensor::{Tensor, TensorData};

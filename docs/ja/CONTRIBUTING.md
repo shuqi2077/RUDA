@@ -35,4 +35,4 @@ cargo tree -p ruda-driver-cuda --no-default-features --features direct-ptx --edg
 
 ビルドとデモの開始点は[はじめに](getting-started.md)を参照してください。
 
-貢献者はコードを提出する権利を持つ必要があります。Ruda 独自の貢献には Apache-2.0 を適用し、サードパーティのコードは元のライセンスと適用条件を保持します。
+貢献者はコードを提出する権利を持つ必要があります。Ruda 独自の貢献には ApacheNC-2.0 を適用し、サードパーティのコードは元のライセンスと適用条件を保持します。

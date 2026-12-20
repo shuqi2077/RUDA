@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Small full-model example: hidden Linear uses Muon, head and biases use AdamW.
 //! This is a correctness/usage example, not a speed or convergence benchmark.
 use ruda_autodiff::Autodiff;

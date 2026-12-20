@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Infinite-domain quadrature by rational variable transforms and existing GK15.
 //! Not a Cauchy principal-value or oscillatory-tail algorithm. Error is estimated,
 //! not a proof of absolute convergence. Interior singularities need explicit splits.

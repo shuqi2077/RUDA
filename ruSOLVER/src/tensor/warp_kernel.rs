@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! One full 32-lane plane per block/system. All collectives are outside divergent
 //! lane branches; all shared-memory hand-offs have explicit block barriers.
 //! No warp-lockstep memory assumption and no per-lane early termination.

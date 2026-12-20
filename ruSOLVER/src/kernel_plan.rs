@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Dependency-free launch geometry for the opt-in warp-shared direct solvers.
 //! This describes source-level storage/work, NOT measured bandwidth or latency.
 use core::fmt;

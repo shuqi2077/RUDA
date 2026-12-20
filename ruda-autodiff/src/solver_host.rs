@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Opt-in real FP64 solver operations on the EXISTING Ruda autodiff graph.
 //!
 //! Explicitly HOST only: APIs take Autodiff<Host>, so a GPU tensor cannot silently

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Opt-in native device kernels. No numerical operation falls back to the host.
 //! Contiguous FP32 batched input only. LU/Cholesky/eigen n<=32, QR n<=32
 //! and m<=64, dense CG n<=128. Consult each explicit API for its shape contract.

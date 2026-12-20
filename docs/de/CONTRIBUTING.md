@@ -35,4 +35,4 @@ cargo tree -p ruda-driver-cuda --no-default-features --features direct-ptx --edg
 
 Den Einstieg zu Build und Demonstration finden Sie unter [Erste Schritte](getting-started.md).
 
-Beitragende müssen berechtigt sein, ihren Code einzureichen. Originäre Ruda-Beiträge verwenden Apache-2.0; Drittanbieter-Code behält seine ursprüngliche Lizenz und die geltenden Bedingungen.
+Beitragende müssen berechtigt sein, ihren Code einzureichen. Originäre Ruda-Beiträge verwenden ApacheNC-2.0; Drittanbieter-Code behält seine ursprüngliche Lizenz und die geltenden Bedingungen.

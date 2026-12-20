@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 """Explicit gradient-guard validation; missing tools are BLOCKED, never PASS.
 
 No automatic installation, CPU fallback, whole-workspace all-features build,

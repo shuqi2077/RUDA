@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Borrow existing ruSPARSE storage; no second owning sparse-format library.
 use crate::{
     LinearOperator, SolverError, JacobiPreconditioner

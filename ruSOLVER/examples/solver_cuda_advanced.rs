@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Real CUDA smoke workload; missing/unsupported devices fail explicitly.
 use ruda_core::tensor::data::TensorData;
 use ruda_driver_cuda::{CudaDevice, CudaRuntime};

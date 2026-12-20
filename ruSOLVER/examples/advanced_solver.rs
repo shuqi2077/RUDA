@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 use rusolver::{Matrix,Svd};
 use rusolver::complex::{Complex64 as C,ComplexMatrix,ComplexLu};
 use rusolver::sparse_direct::SparseLu;

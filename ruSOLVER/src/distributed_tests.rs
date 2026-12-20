@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 use crate::{distributed::*,SolverError,CgOptions,IterativeStatus};
 use std::{sync::mpsc,thread,time::Duration};
 enum Message{Call{rank:usize,phase:u64,data:Vec<f64>,reply:mpsc::Sender<Result<Vec<Vec<f64>>,SolverError>>},Abort(String)}

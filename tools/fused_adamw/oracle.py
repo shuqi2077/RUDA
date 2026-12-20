@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 """Independent CPU PyTorch fixtures and FP32 formula cross-check.
 
 This executes Python/NumPy/PyTorch, NOT RUDA Rust or GPU kernels. A passing result

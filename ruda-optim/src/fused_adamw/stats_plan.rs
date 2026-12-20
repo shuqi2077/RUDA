@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Layout only: no GPU, allocation, host gradient data, or hidden fallback.
 //! Used by the production training adapter before any kernel is submitted.
 /// Maximum input rows merged by one warp in each hierarchy stage.

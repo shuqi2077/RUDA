@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Small direct-solver A/B benchmark. Measures synchronized API wall time,
 //! INCLUDING allocation, submission and completion (not GPU event time).
 #[path="../tests/warp_common/mod.rs"]mod common;

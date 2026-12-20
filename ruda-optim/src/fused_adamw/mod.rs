@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Opt-in, out-of-place AdamW updates with FP32 master parameters and moments.
 //!
 //! `fused-adamw` provides configuration and a CPU **reference**, not a fallback.

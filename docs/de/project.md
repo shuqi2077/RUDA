@@ -1,6 +1,7 @@
 # Ruda — Hochleistungsrechnen mit Rust
 
 ![Rust](https://img.shields.io/badge/Rust-2024_Edition-orange?logo=rust&logoColor=white)
+[![License: ApacheNC-2.0](https://img.shields.io/badge/License-ApacheNC--2.0-red.svg)](../../LICENSE)
 ![Sprache](https://img.shields.io/github/languages/top/shuqi2077/RUDA)
 ![Forks](https://img.shields.io/github/forks/shuqi2077/RUDA?style=flat)
 ![Issues](https://img.shields.io/github/issues/shuqi2077/RUDA)
@@ -132,4 +133,4 @@ Wenn Sie sich für Rust, GPU-Kernels, Compiler oder Hochleistungsrechnen interes
 
 [Hinweise zu Drittanbietern](../../THIRD_PARTY_NOTICES.md)
 
-Originärer Ruda-Softwarecode, für den das Projekt das Recht zur Lizenzvergabe besitzt, steht unter der [Apache License 2.0](../../LICENSE). Dateien Dritter behalten ihre ursprünglichen Lizenzen; die Lizenz im Stammverzeichnis setzt die `MIT OR Apache-2.0`-Deklarationen übernommener Komponenten nicht außer Kraft.
+Originärer Ruda-Softwarecode, für den das Projekt das Recht zur Lizenzvergabe besitzt, steht unter der [Apache 2.0 + NO CLAUDE License (ApacheNC-2.0)](../../LICENSE). Dateien Dritter behalten ihre ursprünglichen Lizenzen; die Lizenz im Stammverzeichnis setzt die `MIT OR Apache-2.0`-Deklarationen übernommener Komponenten nicht außer Kraft.

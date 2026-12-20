@@ -40,7 +40,7 @@ setup(
     long_description_content_type="text/markdown",
     url="https://github.com/shuqi2077/RUDA",
     project_urls={"Documentation": "https://shuqi2077.github.io/RUDA/en/docs/native-pytorch/"},
-    license="Apache-2.0 AND MIT",
+    license="LicenseRef-ApacheNC-2.0 AND Apache-2.0 AND MIT",
     python_requires=f">={sys.version_info.major}.{sys.version_info.minor},<{sys.version_info.major}.{sys.version_info.minor + 1}",
     install_requires=[f"torch=={torch.__version__}"],
     package_data={"ruda_torch": ["ruda_torch_native.dll", "libruda_torch_native.so", "csrc/*.cpp", "csrc/*.inc"]},

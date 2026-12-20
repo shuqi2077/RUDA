@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 """Run numerical-library checks with explicit host/device evidence and no auto-install.
 
 rust-host compiles the actual library sources with rustc and no Cargo dependency

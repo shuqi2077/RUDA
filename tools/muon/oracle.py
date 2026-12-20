@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 """Independent numerical experiments, NOT a RUDA Rust/GPU execution test.
 
 Compare a NumPy FP32 transcription to separately expressed PyTorch FP64 math.

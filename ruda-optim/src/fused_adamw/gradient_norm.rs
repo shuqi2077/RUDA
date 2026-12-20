@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Local optimizer-group L2 diagnostics and non-finite policy.
 //!
 //! The norm covers the supplied tensors as if concatenated, AFTER FP32 unscale.

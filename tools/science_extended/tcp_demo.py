@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 """Run the compiled Rust/ruCCL distributed-CG example as real OS processes.
 
 Loopback CPU/TCP correctness demonstration, not GPU/RDMA performance. Server

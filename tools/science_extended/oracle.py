@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 """Independent host formula experiments. Never a substitute for running RUDA Rust/GPU code.
 
 NumPy/SciPy reference solvers and PyTorch CPU autograd provide the oracles.
@@ -326,7 +326,7 @@ def main():
     r['timestamp_utc']=dt.datetime.now(dt.timezone.utc).isoformat();args.output.write_text(json.dumps(r,indent=2,allow_nan=False)+'\n')
     if args.write_fixtures:
         here=Path(__file__).parent;(here/'fixtures.json').write_text(json.dumps({'source':'SciPy SVD/pinv; generated independently from the Rust implementation','fixtures':fixtures},indent=2)+'\n')
-        parts=['// SPDX-License-Identifier: Apache-2.0','// Independently generated SciPy references; Rust tests still need execution.','use super::*;']
+        parts=['// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0','// Independently generated SciPy references; Rust tests still need execution.','use super::*;']
         for i,f in enumerate(fixtures):
             def array(values):return ','.join(repr(float(x)) for x in values)
             parts.append(f'''#[test]fn external_svd_fixture_{i}(){{

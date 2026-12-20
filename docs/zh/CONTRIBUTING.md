@@ -33,4 +33,4 @@ cargo tree -p ruda-driver-cuda --no-default-features --features direct-ptx --edg
 
 实际构建与演示入口见[快速开始](getting-started.md)。
 
-提交者应确认有权提交相关代码。Ruda 原创贡献采用 Apache-2.0；第三方代码保持其原许可和适用条件。
+提交者应确认有权提交相关代码。Ruda 原创贡献采用 ApacheNC-2.0；第三方代码保持其原许可和适用条件。

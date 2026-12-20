@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Explicit experimental fast paths; no silent algorithm/backend substitution.
 use super::{BatchedCholeskyOptions, BatchedCholeskyResult, BatchedLuOptions,
     BatchedLuResult, DeviceSolverError, validate_tensor, warp_kernel};

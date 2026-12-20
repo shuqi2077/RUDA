@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 """Run explicit fused AdamW checks/benchmarks; missing tools are BLOCKED, never PASS.
 
 No installations, implicit CPU fallback, or whole-workspace --all-features runs.

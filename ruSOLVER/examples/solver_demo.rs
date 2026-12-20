@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 use rusolver::{
     Matrix, Lu, Cholesky, Qr, symmetric_eigen, conjugate_gradient, JacobiPreconditioner,
     relative_residual

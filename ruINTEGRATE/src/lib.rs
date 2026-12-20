@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 #![forbid(unsafe_code)]
 //! Host FP64 scientific integration. This package has no runtime, tensor, BLAS,
 //! Python, or GPU dependency (the stiff method uses host rusolver). Callbacks are explicit host functions.

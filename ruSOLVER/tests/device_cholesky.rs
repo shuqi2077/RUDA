@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Hardware-required tests: explicitly selected, never reported as pass without CUDA.
 use ruda_core::tensor::data::TensorData;
 use ruda_driver_cuda::{

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Explicit parameter routing. Reuses existing optimizers; never guesses roles
 //! from rank alone (embeddings and output heads are also matrices).
 use alloc::{format, string::String, vec::Vec};

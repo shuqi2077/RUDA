@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Hardware tests: explicitly opt in, no simulator/CPU fallback and no ignored tests.
 #[path = "fused_adamw/common.rs"] mod common;
 #[path = "../examples/gradient_guard/staged.rs"] mod staged;

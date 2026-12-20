@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 """CPU-only numerical experiment, NOT execution of RUDA/Rust/CUDA kernels.
 
 Compare a NumPy FP32 model of the device reduction tree to an independent FP64

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Measure guarded fused AdamW against an explicit materialized-gradient baseline.
 //! Includes the SAME device norm + compact host readback in both paths.
 #[path = "../tests/fused_adamw/common.rs"] mod common;

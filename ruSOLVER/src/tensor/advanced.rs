@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Explicit opt-in device FP32 APIs. No casts, no implicit host computation.
 use super::{DeviceSolverError,validate_tensor,elements,advanced_kernel};
 use ruda_core::{device::Device,tensor::DType};

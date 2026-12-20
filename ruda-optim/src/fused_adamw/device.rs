@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 use super::{AdamWOptions, FusedAdamWError, StepControl, config::checked_elements, kernel};
 use ruda_core::{device::Device, tensor::DType};
 use ruda_kernel::{

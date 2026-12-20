@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Sparse Gaussian elimination with partial row pivoting and exact fill-in.
 //! Uses ordered sparse rows throughout; NEVER silently densifies or drops small fill.
 //! No symbolic reuse, supernodes, parallel factorization or fill-reducing ordering.

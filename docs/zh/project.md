@@ -126,4 +126,4 @@ print((x + x).cpu())
 
 [第三方许可声明](../../THIRD_PARTY_NOTICES.md)
 
-项目自身有权授权的 Ruda 原创软件代码采用 [Apache License 2.0](../../LICENSE)。第三方文件继续适用其原有许可；迁入组件中的 `MIT OR Apache-2.0` 声明不会被根许可证覆盖。
+项目自身有权授权的 Ruda 原创软件代码采用 [Apache 2.0 + NO CLAUDE License (ApacheNC-2.0)](../../LICENSE)。第三方文件继续适用其原有许可；迁入组件中的 `MIT OR Apache-2.0` 声明不会被根许可证覆盖。

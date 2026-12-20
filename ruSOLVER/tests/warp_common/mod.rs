@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Real-device test/benchmark helpers, not a mocked runtime.
 #![allow(dead_code)]
 use ruda_core::{future::block_on,tensor::data::TensorData};

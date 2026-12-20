@@ -33,4 +33,4 @@ cargo tree -p ruda-driver-cuda --no-default-features --features direct-ptx --edg
 
 See [Getting started](getting-started.md) for the build and demonstration entry point.
 
-Contributors must have the right to submit their code. Original Ruda contributions use Apache-2.0; third-party code retains its original license and applicable terms.
+Contributors must have the right to submit their code. Original Ruda contributions use ApacheNC-2.0; third-party code retains its original license and applicable terms.

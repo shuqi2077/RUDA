@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
 //! Multiprocess CPU/TCP demo using existing ruCCL. NOT a GPU distributed solver.
 //! Terminal 1: distributed-cg server 127.0.0.1:45670 2
 //! Terminal 2: distributed-cg rank   127.0.0.1:45670 2 0 32
