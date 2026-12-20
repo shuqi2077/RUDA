@@ -8727,7 +8727,7 @@ dependencies = [
 
 [[package]]
 name = "ruda-store-safetensors-tests"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "float-cmp",
  "ruda-autodiff",
