@@ -96,6 +96,6 @@ default-features = false
 
 [dependencies.ruda-kernel]
 path = "../ruda-kernel"
-version = "0.1.61"
+version = "0.1.62"
 default-features = false
 features = ["frontend", "library"]
