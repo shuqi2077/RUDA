@@ -8554,7 +8554,7 @@ dependencies = [
 
 [[package]]
 name = "ruda-nn"
-version = "0.21.90"
+version = "0.21.91"
 dependencies = [
  "num-traits",
  "rstest",
