@@ -42,7 +42,7 @@ optional = true
 
 [dependencies.ruda-core]
 path = "../../ruda-core"
-version = "0.1.16"
+version = "0.1.17"
 default-features = false
 features = [ "tensor-host-storage",]
 
