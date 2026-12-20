@@ -141,6 +141,6 @@ features = [ "frontend", "frontend-default", "frontend-tests", "library", "libra
 
 [dependencies.ruda-compiler]
 path = "../../ruda-compiler"
-version = "0.1.32"
+version = "0.1.33"
 default-features = false
 features = [ "cpp",]
