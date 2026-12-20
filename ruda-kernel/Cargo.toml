@@ -171,7 +171,7 @@ optional = true
 [dependencies.ruda]
 package = "ruda-runtime"
 path = "../ruda-runtime"
-version = "0.1.36"
+version = "0.1.37"
 default-features = false
 optional = true
 
