@@ -52,10 +52,10 @@ fn suffix<F:Float,V:Size>(left:&Tensor<F>,right:&Tensor<F>,out:&mut Array<F>,
 
 #[ruda(launch)]
 fn columns<F:Float,V:Size>(left:&Tensor<F>,right:&Tensor<F>,out:&mut Array<F>,
-    #[comptime] shape:Vec<usize>,#[comptime] width:usize,#[comptime] inner:usize,#[comptime] mean:bool,
+    #[comptime] shape:Vec<usize>,#[comptime] width:usize,#[comptime] inner:usize,#[comptime] tiles:usize,#[comptime] mean:bool,
     #[comptime] left_vector:bool,#[comptime] right_vector:bool)
 {
-    let tiles=comptime!(inner.div_ceil(32*V::value()));let outer=RUDA_POS_X as usize/tiles;
+    let outer=RUDA_POS_X as usize/tiles;
     let lane=UNIT_POS_X as usize;let part=UNIT_POS_Y as usize;
     let column=((RUDA_POS_X as usize%tiles)*32+lane)*V::value();let mut sum=Vector::<f32,V>::new(0.0f32);
     if column<inner {
@@ -238,10 +238,11 @@ pub(super) fn prepare(client:&ComputeClient<CudaRuntime>,left:&View,right:&View,
             else {suffix::prepare::<$f,CudaRuntime>(client,grid,RudaDim::new_1d(threads.max(128) as u32),1,
                 left.arg(),right.arg(),out.array_arg(),shape,width,threads,left_vector,right_vector,mean)}
         } else if path==1 {
+            let inner=axes.unwrap().1;
             if column_vector==4 {columns::prepare::<$f,CudaRuntime>(client,grid,RudaDim::new_2d(32,8),4,
-                left.arg(),right.arg(),out.array_arg(),shape,width,axes.unwrap().1,mean,left_vector,right_vector)}
+                left.arg(),right.arg(),out.array_arg(),shape,width,inner,inner.div_ceil(32*4),mean,left_vector,right_vector)}
             else {columns::prepare::<$f,CudaRuntime>(client,grid,RudaDim::new_2d(32,8),1,
-                left.arg(),right.arg(),out.array_arg(),shape,width,axes.unwrap().1,mean,left_vector,right_vector)}
+                left.arg(),right.arg(),out.array_arg(),shape,width,inner,inner.div_ceil(32),mean,left_vector,right_vector)}
         } else {
             arbitrary::prepare::<$f,CudaRuntime>(client,grid,RudaDim::new_1d(256),
                 left.arg(),right.arg(),out.array_arg(),shape,strides,mask,width,mean)

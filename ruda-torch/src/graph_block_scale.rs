@@ -21,10 +21,10 @@ fn decode<E:Numeric,V:Size>(source:&Tensor<E>,position:usize,#[comptime] dtype:u
 
 #[ruda]
 fn scale<V:Size>(value:Vector<f32,V>,scales:&Tensor<f32>,row:usize,column:usize,
-    #[comptime] columns:usize,#[comptime] block_rows:usize,#[comptime] block_columns:usize)->Vector<f32,V>
+    #[comptime] columns:usize,#[comptime] block_rows:usize,#[comptime] block_columns:usize,#[comptime] aligned:bool)->Vector<f32,V>
 {
     let base=row/block_rows*comptime!(columns/block_columns);let mut result=value;
-    if comptime!(block_columns%V::value()==0) {
+    if comptime!(aligned) {
         result*=Vector::new(scales[base+column/block_columns]);
     } else {
         #[unroll] for lane in 0usize..V::value() {result[lane]*=scales[base+(column+lane)/block_columns];}
@@ -34,12 +34,12 @@ fn scale<V:Size>(value:Vector<f32,V>,scales:&Tensor<f32>,row:usize,column:usize,
 
 #[ruda(launch)]
 fn scaled_copy<E:Numeric,V:Size>(source:&Tensor<E>,scales:&Tensor<f32>,out:&mut Tensor<f32>,
-    #[comptime] columns:usize,#[comptime] block_rows:usize,#[comptime] block_columns:usize,#[comptime] dtype:u32)
+    #[comptime] columns:usize,#[comptime] block_rows:usize,#[comptime] block_columns:usize,#[comptime] aligned:bool,#[comptime] dtype:u32)
 {
     let position=ABSOLUTE_POS as usize*V::value();
     if position<out.len() {
         let value=decode::<E,V>(source,position,dtype);
-        let result=scale(value,scales,position/columns,position%columns,columns,block_rows,block_columns);
+        let result=scale(value,scales,position/columns,position%columns,columns,block_rows,block_columns,aligned);
         let mut packed=out.slice_mut(0usize,out.len()).into_vectorized().with_vector_size::<V>();
         packed[position/V::value()]=result;
     }
@@ -52,7 +52,7 @@ pub(super) fn prepare(c:&ComputeClient<CudaRuntime>,source:&View,scales:&View,ou
     let vector=super::row_cached::memory_vector_size(c,columns,&[source,out],8);
     let grid=RudaCount::Static(out.len.div_ceil(128*vector) as u32,1,1);
     macro_rules! launch {($e:ty,$v:ty)=>{scaled_copy::prepare::<$e,CudaRuntime>(c,grid,RudaDim::new_1d(128),<$v as Size>::value(),
-        source.arg(),scales.arg(),out.arg(),columns,block_rows,block_columns,source.dtype)};}
+        source.arg(),scales.arg(),out.arg(),columns,block_rows,block_columns,block_columns%vector==0,source.dtype)};}
     macro_rules! typed {($e:ty)=>{match vector {8=>launch!($e,Const<8>),4=>launch!($e,Const<4>),2=>launch!($e,Const<2>),_=>launch!($e,Const<1>)}};}
     match source.dtype {0=>typed!(f32),1=>typed!(f16),2=>typed!(bf16),12|13|15=>typed!(u8),_=>unreachable!()}
 }
@@ -93,7 +93,7 @@ fn stage<E:Numeric>(source:&Tensor<E>,scales:&Tensor<f32>,outputs:&mut Sequence<
                     value=decode_value(raw,dtype);
                 } else {value=decode::<E,Const<4>>(source,batch_base+r*columns+col,dtype);}
                 if comptime!(scaled) {
-                    value=scale(value,scales,r,col,columns,block_rows,block_columns);
+                    value=scale(value,scales,r,col,columns,block_rows,block_columns,comptime!(block_columns%4==0));
                 }
                 if comptime!(store) {
                     if owner {

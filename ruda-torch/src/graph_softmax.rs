@@ -43,7 +43,7 @@ fn fused_softmax<V:Size>(inputs32:&Sequence<Tensor<f32>>,inputs16:&Sequence<Tens
     inputsbf:&Sequence<Tensor<bf16>>,masks:&Sequence<Tensor<u8>>,
     outputs32:&mut Sequence<Tensor<f32>>,outputs16:&mut Sequence<Tensor<f16>>,
     outputsbf:&mut Sequence<Tensor<bf16>>,rows:usize,
-    #[comptime] shape:Vec<usize>,#[comptime] width:usize,#[comptime] threads:usize,#[comptime] periods:Vec<usize>,
+    #[comptime] shape:Vec<usize>,#[comptime] width:usize,#[comptime] threads:usize,#[comptime] chunks:usize,#[comptime] periods:Vec<usize>,
     #[comptime] input_types:Vec<u32>,#[comptime] input_slots:Vec<usize>,
     #[comptime] codes:Vec<u32>,#[comptime] left:Vec<usize>,#[comptime] right:Vec<usize>,
     #[comptime] third:Vec<usize>,#[comptime] scalars:Vec<u32>,
@@ -54,7 +54,6 @@ fn fused_softmax<V:Size>(inputs32:&Sequence<Tensor<f32>>,inputs16:&Sequence<Tens
     let thread=UNIT_POS as usize%threads;
     if comptime!(threads==32) {row=row*4+UNIT_POS as usize/32;}
     if row<rows {
-        let chunks=comptime!(width.div_ceil(threads*V::value()));
         let mut cached=Array::<Vector<f32,V>>::new(chunks);
         let mut scratch=SharedMemory::<f32>::new(2*(threads/32));
         let mut maximum=f32::new(f32::NEG_INFINITY);
@@ -208,7 +207,7 @@ pub(super) fn prepare(c:&ComputeClient<CudaRuntime>,tensors:&[View],nodes:&[Node
     macro_rules! run {($v:ty)=>{unsafe {fused_softmax::prepare::<CudaRuntime>(c,super::row_cached::norm_grid(rows,threads),super::row_cached::norm_block(threads),<$v as Size>::value(),
         arguments!(external.iter().copied(),0,f32),arguments!(external.iter().copied(),1,f16),arguments!(external.iter().copied(),2,bf16),arguments!(external.iter().copied(),3,u8),
         arguments!(unique.iter().copied(),0,f32),arguments!(unique.iter().copied(),1,f16),arguments!(unique.iter().copied(),2,bf16),
-        rows,first.shape.clone(),width,threads,periods,input_types,input_slots,codes,left,right,third,scalars,output_types,output_slots,stores,
+        rows,first.shape.clone(),width,threads,width.div_ceil(threads*vector),periods,input_types,input_slots,codes,left,right,third,scalars,output_types,output_slots,stores,
         softmax-start,source,nodes[softmax].op==103)}};}
     let kernel=match vector {8=>run!(Const<8>),4=>run!(Const<4>),2=>run!(Const<2>),_=>run!(Const<1>)};
     Some((end-start,kernel))

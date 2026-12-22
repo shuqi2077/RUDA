@@ -2,11 +2,10 @@ use super::*;
 
 #[ruda(launch)]
 fn rotate<F:Float,V:Size>(input:&Tensor<F>,cos:&Tensor<F>,sin:&Tensor<F>,out:&mut Tensor<F>,
-    #[comptime] shape:Vec<usize>,#[comptime] half:usize,#[comptime] subtract:bool)
+    #[comptime] shape:Vec<usize>,#[comptime] half:usize,#[comptime] groups:usize,#[comptime] subtract:bool)
 {
     let p=ABSOLUTE_POS as usize;
     if p<out.len()/(2*V::value()) {
-        let groups=comptime!(half/V::value());
         let base=(p/groups)*(2*half)+(p%groups)*V::value();
         let packed=input.slice(0usize,input.len()).into_vectorized().with_vector_size::<V>();
         let lower=packed[base/V::value()];let upper=packed[(base+half)/V::value()];
@@ -37,7 +36,7 @@ pub(super) fn prepare(client:&ComputeClient<CudaRuntime>,input:&View,cos:&View,s
     let vector=if half%4==0 && [input,out].iter().all(|v|v.handle.offset_start.unwrap_or(0)%(4*element_bytes(v.dtype)) as u64==0) {4}else {1};
     let grid=RudaCount::Static(u32::try_from((out.len/(2*vector)).div_ceil(128)).expect("rotary grid overflow"),1,1);
     macro_rules! run {($f:ty,$v:ty)=>{unsafe {rotate::prepare::<$f,CudaRuntime>(client,grid,RudaDim::new_1d(128),<$v as Size>::value(),
-        input.arg(),cos.arg(),sin.arg(),out.arg(),input.shape.clone(),half,subtract)}};}
+        input.arg(),cos.arg(),sin.arg(),out.arg(),input.shape.clone(),half,half/vector,subtract)}};}
     match (input.dtype,vector) {
         (0,4)=>run!(f32,Const<4>),(1,4)=>run!(f16,Const<4>),(2,4)=>run!(bf16,Const<4>),
         (0,_)=>run!(f32,Const<1>),(1,_)=>run!(f16,Const<1>),(2,_)=>run!(bf16,Const<1>),_=>unreachable!(),
