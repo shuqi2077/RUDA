@@ -449,15 +449,15 @@ def test_large_graph_4096_scaling_and_extended_comm_id_encoding():
     }
     for l_idx in range(num_layers):
         p = f"l{l_idx}"
-        specs[f"{p}_input_norm"] = TensorSpec((hidden,), "bfloat16")
-        specs[f"{p}_q_proj"] = TensorSpec((16, hidden), "bfloat16")
-        specs[f"{p}_k_proj"] = TensorSpec((8, hidden), "bfloat16")
-        specs[f"{p}_v_proj"] = TensorSpec((8, hidden), "bfloat16")
-        specs[f"{p}_o_proj"] = TensorSpec((hidden, 16), "bfloat16")
+        specs[f"{p}_in_norm"] = TensorSpec((hidden,), "bfloat16")
+        specs[f"{p}_q_w"] = TensorSpec((16, hidden), "bfloat16")
+        specs[f"{p}_k_w"] = TensorSpec((8, hidden), "bfloat16")
+        specs[f"{p}_v_w"] = TensorSpec((8, hidden), "bfloat16")
+        specs[f"{p}_o_w"] = TensorSpec((hidden, 16), "bfloat16")
         specs[f"{p}_post_norm"] = TensorSpec((hidden,), "bfloat16")
-        specs[f"{p}_gate_proj"] = TensorSpec((inter, hidden), "bfloat16")
-        specs[f"{p}_up_proj"] = TensorSpec((inter, hidden), "bfloat16")
-        specs[f"{p}_down_proj"] = TensorSpec((hidden, inter), "bfloat16")
+        specs[f"{p}_gate_w"] = TensorSpec((inter, hidden), "bfloat16")
+        specs[f"{p}_up_w"] = TensorSpec((inter, hidden), "bfloat16")
+        specs[f"{p}_down_w"] = TensorSpec((hidden, inter), "bfloat16")
         specs[f"{p}_kv_desc"] = TensorSpec((16,), "int64")
 
     with pytest.raises(ValueError, match="256 nodes"):

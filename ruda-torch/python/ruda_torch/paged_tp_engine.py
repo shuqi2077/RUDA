@@ -400,52 +400,79 @@ def build_paged_tp_decode_graph_ops(
         next_auto_slot += 1
         return s
 
+    perm_0213 = _pack_perm((0, 2, 1, 3))
     ops: list[GraphOp] = []
     cur = "hidden"
 
     for l_idx in range(num_layers):
         p = f"l{l_idx}"
         kv_desc = f"{p}_kv_desc"
-        ops.append(GraphOp.rms_norm(f"{p}_in_norm", cur, f"{p}_input_norm", eps=rms_norm_eps))
+        norm1 = f"{p}_in_norm_out"
+        ops.append(GraphOp.rms_norm(norm1, cur, f"{p}_in_norm", eps=rms_norm_eps))
 
-        q_mm = f"{p}_q_mm" if has_qkv_bias else f"{p}_q_lin"
-        k_mm = f"{p}_k_mm" if has_qkv_bias else f"{p}_k_lin"
-        v_mm = f"{p}_v_mm" if has_qkv_bias else f"{p}_v_lin"
-        ops.append(GraphOp("mm_rhs_transposed", q_mm, f"{p}_in_norm", f"{p}_q_proj"))
-        ops.append(GraphOp("mm_rhs_transposed", k_mm, f"{p}_in_norm", f"{p}_k_proj"))
-        ops.append(GraphOp("mm_rhs_transposed", v_mm, f"{p}_in_norm", f"{p}_v_proj"))
+        q_mm = f"{p}_q_mm"
+        k_mm = f"{p}_k_mm"
+        v_mm = f"{p}_v_mm"
+        ops.append(GraphOp("mm_rhs_transposed", q_mm, norm1, f"{p}_q_w"))
+        ops.append(GraphOp("mm_rhs_transposed", k_mm, norm1, f"{p}_k_w"))
+        ops.append(GraphOp("mm_rhs_transposed", v_mm, norm1, f"{p}_v_w"))
         if has_qkv_bias:
-            ops.append(GraphOp("add_broadcast", f"{p}_q_lin", q_mm, f"{p}_q_bias", 1.0))
-            ops.append(GraphOp("add_broadcast", f"{p}_k_lin", k_mm, f"{p}_k_bias", 1.0))
-            ops.append(GraphOp("add_broadcast", f"{p}_v_lin", v_mm, f"{p}_v_bias", 1.0))
+            ops.append(GraphOp("add_broadcast", f"{p}_q_b_out", q_mm, f"{p}_q_b", 1.0))
+            ops.append(GraphOp("add_broadcast", f"{p}_k_b_out", k_mm, f"{p}_k_b", 1.0))
+            ops.append(GraphOp("add_broadcast", f"{p}_v_b_out", v_mm, f"{p}_v_b", 1.0))
+            q_mm, k_mm, v_mm = f"{p}_q_b_out", f"{p}_k_b_out", f"{p}_v_b_out"
 
         ops.append(
             GraphOp(
                 "reshape_copy",
                 f"{p}_q_4d",
-                f"{p}_q_lin",
+                q_mm,
                 shape=(batch_size, seq_len, local_q_heads, head_dim),
             )
         )
-        ops.append(GraphOp("permute_copy", f"{p}_q_bhsd", f"{p}_q_4d", scalar=_pack_perm((0, 2, 1, 3))))
+        ops.append(
+            GraphOp(
+                "permute_copy",
+                f"{p}_q_bhsd",
+                f"{p}_q_4d",
+                scalar=perm_0213,
+                shape=(batch_size, local_q_heads, seq_len, head_dim),
+            )
+        )
         ops.append(
             GraphOp(
                 "reshape_copy",
                 f"{p}_k_4d",
-                f"{p}_k_lin",
+                k_mm,
                 shape=(batch_size, seq_len, local_kv_heads, head_dim),
             )
         )
-        ops.append(GraphOp("permute_copy", f"{p}_k_bhsd", f"{p}_k_4d", scalar=_pack_perm((0, 2, 1, 3))))
+        ops.append(
+            GraphOp(
+                "permute_copy",
+                f"{p}_k_bhsd",
+                f"{p}_k_4d",
+                scalar=perm_0213,
+                shape=(batch_size, local_kv_heads, seq_len, head_dim),
+            )
+        )
         ops.append(
             GraphOp(
                 "reshape_copy",
                 f"{p}_v_4d",
-                f"{p}_v_lin",
+                v_mm,
                 shape=(batch_size, seq_len, local_kv_heads, head_dim),
             )
         )
-        ops.append(GraphOp("permute_copy", f"{p}_v_bhsd", f"{p}_v_4d", scalar=_pack_perm((0, 2, 1, 3))))
+        ops.append(
+            GraphOp(
+                "permute_copy",
+                f"{p}_v_bhsd",
+                f"{p}_v_4d",
+                scalar=perm_0213,
+                shape=(batch_size, local_kv_heads, seq_len, head_dim),
+            )
+        )
 
         ops.append(GraphOp("rotary_add", f"{p}_q_rot", f"{p}_q_bhsd", "cos", third="sin"))
         ops.append(GraphOp("rotary_add", f"{p}_k_rot", f"{p}_k_bhsd", "cos", third="sin"))
@@ -457,16 +484,23 @@ def build_paged_tp_decode_graph_ops(
         )
 
         ops.append(
-            GraphOp("permute_copy", f"{p}_attn_bshd", f"{p}_attn_bhsd", scalar=_pack_perm((0, 2, 1, 3)))
+            GraphOp(
+                "permute_copy",
+                f"{p}_attn_bshd",
+                f"{p}_attn_bhsd",
+                scalar=perm_0213,
+                shape=(batch_size, seq_len, local_q_heads, head_dim),
+            )
         )
         ops.append(
             GraphOp("reshape_copy", f"{p}_attn_flat", f"{p}_attn_bshd", shape=(tokens, q_width))
         )
-        ops.append(GraphOp("mm_rhs_transposed", f"{p}_o_partial", f"{p}_attn_flat", f"{p}_o_proj"))
+        ops.append(GraphOp("mm_rhs_transposed", f"{p}_o_partial", f"{p}_attn_flat", f"{p}_o_w"))
 
+        h_mid = f"{p}_h_mid"
         ops.append(
             GraphOp.tp_auto_residual_all_reduce(
-                f"{p}_post_attn",
+                h_mid,
                 f"{p}_o_partial",
                 cur,
                 comm_name,
@@ -476,21 +510,22 @@ def build_paged_tp_decode_graph_ops(
             )
         )
 
+        norm2 = f"{p}_post_norm_out"
         ops.append(
-            GraphOp.rms_norm(f"{p}_mlp_norm", f"{p}_post_attn", f"{p}_post_norm", eps=rms_norm_eps)
+            GraphOp.rms_norm(norm2, h_mid, f"{p}_post_norm", eps=rms_norm_eps)
         )
-        ops.append(GraphOp("mm_rhs_transposed", f"{p}_gate", f"{p}_mlp_norm", f"{p}_gate_proj"))
-        ops.append(GraphOp("mm_rhs_transposed", f"{p}_up", f"{p}_mlp_norm", f"{p}_up_proj"))
+        ops.append(GraphOp("mm_rhs_transposed", f"{p}_gate", norm2, f"{p}_gate_w"))
+        ops.append(GraphOp("mm_rhs_transposed", f"{p}_up", norm2, f"{p}_up_w"))
         ops.append(GraphOp.silu(f"{p}_gate_act", f"{p}_gate"))
         ops.append(GraphOp.mul(f"{p}_mlp_hidden", f"{p}_gate_act", f"{p}_up"))
-        ops.append(GraphOp("mm_rhs_transposed", f"{p}_down_partial", f"{p}_mlp_hidden", f"{p}_down_proj"))
+        ops.append(GraphOp("mm_rhs_transposed", f"{p}_down_partial", f"{p}_mlp_hidden", f"{p}_down_w"))
 
-        cur = f"{p}_hidden_out"
+        cur = f"{p}_h_out"
         ops.append(
             GraphOp.tp_auto_residual_all_reduce(
                 cur,
                 f"{p}_down_partial",
-                f"{p}_post_attn",
+                h_mid,
                 comm_name,
                 slot=_next_slot(),
                 numel=payload,
@@ -499,11 +534,11 @@ def build_paged_tp_decode_graph_ops(
         )
 
     if has_final_norm:
-        ops.append(GraphOp.rms_norm("final_hidden", cur, "final_norm", eps=rms_norm_eps))
-        cur = "final_hidden"
+        ops.append(GraphOp.rms_norm("final_norm_out", cur, "final_norm", eps=rms_norm_eps))
+        cur = "final_norm_out"
     if has_lm_head:
-        ops.append(GraphOp("mm_rhs_transposed", "logits", cur, "lm_head"))
-        cur = "logits"
+        ops.append(GraphOp("mm_rhs_transposed", "logits_2d", cur, "lm_head"))
+        cur = "logits_2d"
 
     _ = kv_width
     return ops, cur
