@@ -13,7 +13,7 @@ import torch
 from torch.fx import Graph, GraphModule, Node
 from torch.fx.node import map_arg
 
-from ._graph_spec import GraphOp, MAX_NODES, MAX_TENSORS, TensorSpec, plan_layout, UNARY_CODES, DTYPE_BYTES, INDEX_CODES, TRANSFORM_CODES, PREDICATE_CODES, FACTORY_CODES, MASK_CODES, FP8_DTYPES
+from ._graph_spec import GraphOp, LARGE_MAX_NODES, LARGE_MAX_TENSORS, MAX_NODES, MAX_TENSORS, TensorSpec, plan_layout, UNARY_CODES, DTYPE_BYTES, INDEX_CODES, TRANSFORM_CODES, PREDICATE_CODES, FACTORY_CODES, MASK_CODES, FP8_DTYPES
 from ._compile_patterns import pack_nibbles as _pack_nibbles
 from ._compile_segment_scan import segment_sum as _segment_sum, segment_sum_exp as _segment_sum_exp
 
@@ -122,6 +122,10 @@ def _empty_capable():
 
 def _root_capable():
     return getattr(sys.modules.get(__package__),'_graph_root_available',False)
+
+
+def _scale_capable():
+    return getattr(sys.modules.get(__package__),'_graph_scale_available',False)
 
 
 def _c_ext():
@@ -603,7 +607,7 @@ class NativeRegion(torch.nn.Module):
                     if len({value.device for value in args}) > 1:
                         raise ValueError('native regions require all tensor inputs on the same RUDA device')
                     specs = {name: _input_spec(value) for name, value in zip(self.names, args, strict=True)}
-                    plan_layout(specs, self.nodes, self.outputs,layout_api=int(_layout_capable()),empty_api=int(_empty_capable()),root_api=int(_root_capable()))
+                    plan_layout(specs, self.nodes, self.outputs,layout_api=int(_layout_capable()),empty_api=int(_empty_capable()),root_api=int(_root_capable()),scale_api=int(_scale_capable()))
                     if any(node.dtype in FP8_DTYPES for node in self.nodes) and not getattr(sys.modules.get(__package__),'_graph_fp8_available',False):
                         raise ValueError('native graph FP8 extension unavailable')
                     if any(node.kind in FACTORY_CODES or node.kind in MASK_CODES for node in self.nodes) and not _factory_capable():
@@ -698,7 +702,8 @@ def _make_region(gm, nodes, state, phase, options):
             anchor=by_name[op.left]
             if anchor not in selected and anchor not in dependencies:dependencies.append(anchor)
     outputs = [n for n in nodes if any(user not in selected for user in n.users)]
-    if not outputs or len(dependencies) + len(nodes) > MAX_TENSORS:
+    max_tensors = LARGE_MAX_TENSORS if _scale_capable() else MAX_TENSORS
+    if not outputs or len(dependencies) + len(nodes) > max_tensors:
         return None
     graph, env = Graph(), {}
     for node in dependencies:
@@ -751,11 +756,12 @@ def partition(gm, state, phase, options):
         unsupported = [f'{n.name}: {n.target}' for n in calls if n not in candidates and n not in metadata and n not in operations]
         if unsupported:
             raise NativeCoverageError(f'{phase} is not entirely native: ' + '; '.join(unsupported[:12]))
+    max_nodes = LARGE_MAX_NODES if _scale_capable() else MAX_NODES
     groups, pending = [], []
     for node in all_nodes:
         if node in candidates and options.native != 'off':
             pending.append(node)
-            if len(pending) == MAX_NODES:
+            if len(pending) == max_nodes:
                 groups.append(pending)
                 pending = []
         elif pending:

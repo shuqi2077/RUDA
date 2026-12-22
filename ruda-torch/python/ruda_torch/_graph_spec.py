@@ -7,6 +7,25 @@ import struct
 NO_WEIGHT = 2**32-1
 MAX_NODES = 256
 MAX_TENSORS = 512
+LARGE_MAX_NODES = 4096
+LARGE_MAX_TENSORS = 8192
+
+
+def encode_tp_residual_scalar(slot: int, comm_id: int) -> float:
+    if type(slot) is not int or type(comm_id) is not int or slot < 0 or comm_id < 0:
+        raise ValueError('TP residual all-reduce slot/comm_id must be nonnegative integers')
+    if comm_id < 512 and slot < 16384:
+        return float((slot << 9) | comm_id)
+    if comm_id < 8192 and slot < 1024:
+        return float((1 << 23) | (slot << 13) | comm_id)
+    raise ValueError('TP residual all-reduce slot/comm_id exceeds 24-bit FP32 encoding')
+
+
+def decode_tp_residual_scalar(scalar: float) -> tuple[int, int]:
+    code = int(scalar)
+    if code & (1 << 23):
+        return ((code >> 13) & 1023, code & 8191)
+    return (code >> 9, code & 511)
 FP8_DTYPES = frozenset(('float8_e4m3fn','float8_e5m2','float8_e8m0fnu'))
 DTYPE_BYTES = {'float32':4,'float16':2,'bfloat16':2,'bool':1,'int64':8,'int32':4,'int16':2,'int8':1,'uint8':1,
                **dict.fromkeys(FP8_DTYPES,1)}
@@ -79,6 +98,32 @@ class GraphOp:
         if type(slot) is not int or not 0 <= slot < 32768:
             raise ValueError('TP residual all-reduce slot must be an integer in 0..32767')
         return cls('tp_residual_all_reduce', output, value, residual, float(slot), third=comm)
+    @classmethod
+    def tp_twoshot_all_reduce(cls, output, value, comm, *, slot=0):
+        if type(slot) is not int or not 0 <= slot < 32768:
+            raise ValueError('TP two-shot all-reduce slot must be an integer in 0..32767')
+        return cls('tp_twoshot_all_reduce', output, value, comm, float(slot))
+    @classmethod
+    def tp_twoshot_residual_all_reduce(cls, output, value, residual, comm, *, slot=0):
+        if type(slot) is not int or not 0 <= slot < 32768:
+            raise ValueError('TP two-shot residual all-reduce slot must be an integer in 0..32767')
+        return cls('tp_twoshot_residual_all_reduce', output, value, residual, float(slot), third=comm)
+    @classmethod
+    def tp_auto_all_reduce(cls, output, value, comm, *, slot=0, numel=None, twoshot_threshold=16384):
+        if numel is not None and numel > twoshot_threshold:
+            return cls.tp_twoshot_all_reduce(output, value, comm, slot=slot)
+        return cls.tp_all_reduce(output, value, comm, slot=slot)
+    @classmethod
+    def tp_auto_residual_all_reduce(cls, output, value, residual, comm, *, slot=0, numel=None, twoshot_threshold=16384):
+        if numel is not None and numel > twoshot_threshold:
+            return cls.tp_twoshot_residual_all_reduce(output, value, residual, comm, slot=slot)
+        return cls.tp_residual_all_reduce(output, value, residual, comm, slot=slot)
+    @classmethod
+    def paged_kv_write(cls, output, k_new, v_new, kv_desc):
+        return cls('paged_kv_write', output, k_new, v_new, 0.0, third=kv_desc)
+    @classmethod
+    def paged_decode_attention(cls, output, q, kv_desc, *, scale):
+        return cls('paged_decode_attention', output, q, kv_desc, scale)
 
 # API 3 operators. Codes reuse the production pointwise dispatch where possible.
 UNARY_CODES = {'copy': 0, 'relu': 3, 'exp': 9, 'log': 10, 'sqrt': 11,
@@ -105,10 +150,19 @@ ROTARY_CODES = {'rotary_add':201,'rotary_sub':202}
 PRODUCT_REDUCE_CODES = {'mul_sum_keepdim':203,'mul_sum':204,'mul_mean_keepdim':205,'mul_mean':206}
 STRIDED_TRANSFORM_CODES = {'slice_strided_copy':212,'slice_strided_backward':213,'slice_strided_scatter':214,
     'repeat_copy':215,'repeat_interleave_copy':216}
-TP_COLLECTIVE_CODES = {'tp_all_reduce': 219, 'tp_residual_all_reduce': 220}
+TP_COLLECTIVE_CODES = {
+    'tp_all_reduce': 219,
+    'tp_residual_all_reduce': 220,
+    'tp_twoshot_all_reduce': 221,
+    'tp_twoshot_residual_all_reduce': 222,
+}
+PAGED_KV_CODES = {
+    'paged_kv_write': 223,
+    'paged_decode_attention': 224,
+}
 CODES = {**UNARY_CODES, **BINARY_CODES, **SCALAR_CODES, **MATMUL_CODES,
     **ROTARY_CODES, **PRODUCT_REDUCE_CODES, **ABS_EXTREMUM_CODES, **STRIDED_TRANSFORM_CODES,
-    **TP_COLLECTIVE_CODES,
+    **TP_COLLECTIVE_CODES, **PAGED_KV_CODES,
     'bmm_permuted':207,'group_masked_fill':210,'bmm_grouped':211,'bmm_layout':217,'block_scaled_cast':218,
     'pack_nibbles':193, 'segment_sum':194, 'segment_sum_exp':195,
     'rms_norm': 100, 'softmax': 102, 'log_softmax': 103, 'sum_keepdim': 104,
@@ -159,20 +213,24 @@ def _scalar_fits(dtype,value):
     return math.isfinite(value) and value.is_integer() and low<=value<=high
 
 
-def plan_layout(inputs: Mapping[str,TensorSpec], nodes: Sequence[GraphOp], outputs=None, *, layout_api=0, empty_api=0, root_api=0) -> Layout:
+def plan_layout(inputs: Mapping[str,TensorSpec], nodes: Sequence[GraphOp], outputs=None, *, layout_api=0, empty_api=0, root_api=0, scale_api=0) -> Layout:
     if layout_api not in (0,1):
         raise ValueError('unsupported graph layout extension version')
     if empty_api not in (0,1):
         raise ValueError('unsupported graph empty-tensor extension version')
     if root_api not in (0,1):
         raise ValueError('unsupported graph factory-root extension version')
+    if scale_api not in (0,1):
+        raise ValueError('unsupported graph scale extension version')
+    max_nodes = LARGE_MAX_NODES if scale_api else MAX_NODES
+    max_tensors = LARGE_MAX_TENSORS if scale_api else MAX_TENSORS
     def valid_dimensions(shape):
         return all(type(d) is int and (0 if empty_api else 1)<=d<=2**32-1 for d in shape)
-    if not isinstance(inputs,Mapping) or not (0 if root_api else 1)<=len(inputs)<=MAX_TENSORS:
+    if not isinstance(inputs,Mapping) or not (0 if root_api else 1)<=len(inputs)<=max_tensors:
         raise ValueError('static graph needs named inputs')
     nodes=tuple(nodes)
-    if not 1<=len(nodes)<=MAX_NODES or len(nodes)+len(inputs)>MAX_TENSORS:
-        raise ValueError('static graph accepts 1..256 nodes and at most 512 tensors')
+    if not 1<=len(nodes)<=max_nodes or len(nodes)+len(inputs)>max_tensors:
+        raise ValueError(f'static graph accepts 1..{max_nodes} nodes and at most {max_tensors} tensors')
     names=list(inputs); specs=list(inputs.values()); ids={name:i for i,name in enumerate(names)}
     for name,spec in inputs.items():
         if not isinstance(name,str) or not name or not isinstance(spec,TensorSpec):
@@ -199,7 +257,7 @@ def plan_layout(inputs: Mapping[str,TensorSpec], nodes: Sequence[GraphOp], outpu
         if spec.dtype not in ('float32','float16','bfloat16') and node.kind not in (
                 'copy','reshape_copy','permute_copy','cast','expand_copy','block_scaled_cast','pack_nibbles','index_select','gather','embedding',*STRIDED_TRANSFORM_CODES,*TRANSFORM_CODES,*PREDICATE_CODES,*FACTORY_CODES,*MASK_CODES):
             raise ValueError('nonfloating graph storage requires layout/copy/indexing operations')
-        if node.third is not None and node.kind not in ('where',*ROTARY_CODES,'tp_residual_all_reduce'):raise ValueError('operator does not accept a third tensor input')
+        if node.third is not None and node.kind not in ('where',*ROTARY_CODES,'tp_residual_all_reduce','tp_twoshot_residual_all_reduce','paged_kv_write'):raise ValueError('operator does not accept a third tensor input')
         if node.step is not None and node.kind not in ('arange_integer','arange_float'):raise ValueError('only arange has a step')
         if isinstance(node.scalar,bool): raise TypeError('graph scalar must be a finite number')
         try: scalar=struct.unpack('<f',struct.pack('<f',float(node.scalar)))[0]
@@ -212,20 +270,42 @@ def plan_layout(inputs: Mapping[str,TensorSpec], nodes: Sequence[GraphOp], outpu
                     or (math.copysign(1.,scalar)<0 and scalar==0)):
                 raise ValueError('invalid TP all-reduce input or slot')
             slot_val=int(scalar)
-            if node.kind=='tp_all_reduce':
+            if node.kind in ('tp_all_reduce','tp_twoshot_all_reduce'):
                 if node.right not in ids or node.third is not None:
-                    raise ValueError('tp_all_reduce requires input and communicator descriptor')
+                    raise ValueError(f'{node.kind} requires input and communicator descriptor')
                 b=ids[node.right];comm_spec=specs[b]
             else:
                 if node.right not in ids or node.third not in ids:
-                    raise ValueError('tp_residual_all_reduce requires input, residual and communicator descriptor')
+                    raise ValueError(f'{node.kind} requires input, residual and communicator descriptor')
                 b=ids[node.right]
                 if specs[b]!=spec:
-                    raise ValueError('tp_residual_all_reduce operand shape/dtype mismatch')
+                    raise ValueError(f'{node.kind} operand shape/dtype mismatch')
                 comm_id=ids[node.third];comm_spec=specs[comm_id]
-                scalar=float((slot_val<<9)|comm_id)
+                scalar=encode_tp_residual_scalar(slot_val,comm_id)
             if comm_spec!=TensorSpec((24,),'int64'):
                 raise ValueError('TP all-reduce requires a (24,) int64 communicator descriptor tensor')
+        elif node.kind in PAGED_KV_CODES:
+            if (node.shape is not None or node.dtype is not None
+                    or spec.dtype not in ('float32','float16','bfloat16')
+                    or len(spec.shape)!=4 or 0 in spec.shape or not 1<=spec.shape[3]<=256):
+                raise ValueError('paged KV graph nodes require non-empty 4D [B, H, S, D<=256] floating inputs')
+            if node.kind=='paged_kv_write':
+                if (node.right not in ids or node.third not in ids
+                        or scalar!=0.0 or math.copysign(1.,scalar)<0):
+                    raise ValueError('paged_kv_write requires k_new, v_new, kv_desc and canonical zero scalar')
+                b=ids[node.right];c=ids[node.third]
+                if specs[b]!=spec:
+                    raise ValueError('paged_kv_write k_new/v_new shape or dtype mismatch')
+                if specs[c]!=TensorSpec((16,),'int64') or c>=8192:
+                    raise ValueError('paged_kv_write requires a (16,) int64 KV pool descriptor tensor')
+                scalar=float(c)
+                spec=TensorSpec((1,),spec.dtype)
+            else:
+                if node.right not in ids or node.third is not None or scalar<=0.0:
+                    raise ValueError('paged_decode_attention requires q, kv_desc and positive attention scale')
+                b=ids[node.right]
+                if specs[b]!=TensorSpec((16,),'int64'):
+                    raise ValueError('paged_decode_attention requires a (16,) int64 KV pool descriptor tensor')
         elif node.kind=='block_scaled_cast':
             if (node.right not in ids or node.shape is not None or node.dtype is not None
                     or len(spec.shape)!=2 or 0 in spec.shape

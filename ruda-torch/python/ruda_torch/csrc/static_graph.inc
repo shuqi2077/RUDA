@@ -68,8 +68,8 @@ class StaticGraphBridge {
                     const std::vector<uint32_t>& words,const std::vector<float>& scalars,
                     bool tracked,bool infer):tensors_(tensors),inputs_(inputs),tracked_(tracked) {
     TORCH_CHECK(static_graph_native,"native static graph API is unavailable; rebuild Rust and C++");
-    TORCH_CHECK(scalars.size()>0 && scalars.size()<=256
-      && tensors.size()<=512 && tensors.size()==inputs+scalars.size()
+    TORCH_CHECK(scalars.size()>0 && scalars.size()<=4096
+      && tensors.size()<=8192 && tensors.size()==inputs+scalars.size()
       && words.size()==scalars.size()*3,"invalid static graph header");
     device_index_=resolve_device_index(tensors_[0].device());
     ScopedDeviceIndex device_scope(device_index_);
@@ -100,17 +100,36 @@ class StaticGraphBridge {
       const auto& x=tensors_[root ? out : a]; const auto& y=tensors_[out];
       TORCH_CHECK((dtype_code(x.scalar_type())<=8 && dtype_code(y.scalar_type())<=8)
         || op==0 || op==218 || (op>=112 && op<=115),"FP8 graph storage requires explicit cast or layout operations");
-      TORCH_CHECK((op==7 || op==30 || op==173 || op==183 || op==184 || (op>=211 && op<=217) || (op>=189 && op<=200) || (op>=203 && op<=209) || op==57 || op==104 || op==105 || (op>=112 && op<=124) || (op>=134 && op<=172) || x.sizes()==y.sizes())
+      TORCH_CHECK((op==7 || op==30 || op==173 || op==183 || op==184 || op==223 || (op>=211 && op<=217) || (op>=189 && op<=200) || (op>=203 && op<=209) || op==57 || op==104 || op==105 || (op>=112 && op<=124) || (op>=134 && op<=172) || x.sizes()==y.sizes())
         && (op==114 || op==172 || op==218 || (op>=147 && op<=161) || (op>=164 && op<=167) || x.scalar_type()==y.scalar_type()),"static graph output mismatch");
       TORCH_CHECK((dtype_code(x.scalar_type())<=2 && dtype_code(y.scalar_type())<=2)
         || op==0 || op==218 || (op>=112 && op<=115) || (op>=134 && op<=136) || (op>=140 && op<=172) || op==193 || (op>=212 && op<=216),
         "nonfloating graph tensors require storage/layout/indexing operations");
-      if(op==219 || op==220) {
+      if(op==223) {
+        TORCH_CHECK(b<out && dtype_code(x.scalar_type())<=2 && x.dim()==4 && x.numel()>0
+          && x.size(3)>=1 && x.size(3)<=256 && y.dim()==1 && y.numel()==1
+          && std::isfinite(scalars[i]) && scalars[i]>=0.0f && scalars[i]<8192.0f
+          && std::floor(scalars[i])==scalars[i],"invalid paged_kv_write graph operands");
+        const auto& v_new=tensors_[b];
+        const size_t desc_idx=size_t(scalars[i]);
+        TORCH_CHECK(v_new.sizes()==x.sizes() && v_new.scalar_type()==x.scalar_type() && desc_idx<out,
+          "paged_kv_write k_new/v_new or kv_desc mismatch");
+        const auto& kv_desc=tensors_[desc_idx];
+        TORCH_CHECK(kv_desc.scalar_type()==at::kLong && kv_desc.dim()==1 && kv_desc.numel()==16,
+          "paged_kv_write requires a 16-word int64 KV pool descriptor tensor");
+      } else if(op==224) {
+        TORCH_CHECK(b<out && dtype_code(x.scalar_type())<=2 && x.dim()==4 && x.numel()>0
+          && x.size(3)>=1 && x.size(3)<=256 && std::isfinite(scalars[i]) && scalars[i]>0.0f,
+          "invalid paged_decode_attention graph operands or scale");
+        const auto& kv_desc=tensors_[b];
+        TORCH_CHECK(kv_desc.scalar_type()==at::kLong && kv_desc.dim()==1 && kv_desc.numel()==16,
+          "paged_decode_attention requires a 16-word int64 KV pool descriptor tensor");
+      } else if(op>=219 && op<=222) {
         TORCH_CHECK(b<out && dtype_code(x.scalar_type())<=2 && x.numel()>0
           && std::isfinite(scalars[i]) && scalars[i]>=0 && std::floor(scalars[i])==scalars[i],
           "invalid TP all-reduce graph input or slot encoding");
         uint32_t comm_idx=b, slot=0;
-        if(op==219) {
+        if(op==219 || op==221) {
           TORCH_CHECK(scalars[i]<32768.0f,"TP all-reduce slot out of range");
           slot=uint32_t(scalars[i]);
         } else {
@@ -119,7 +138,8 @@ class StaticGraphBridge {
           TORCH_CHECK(residual.sizes()==x.sizes() && residual.scalar_type()==x.scalar_type(),
             "TP residual all-reduce operand shape/dtype mismatch");
           const uint32_t code=uint32_t(scalars[i]);
-          comm_idx=code&511u; slot=code>>9;
+          if(code&(1u<<23)) { comm_idx=code&8191u; slot=(code>>13)&1023u; }
+          else { comm_idx=code&511u; slot=code>>9; }
           TORCH_CHECK(comm_idx<out && slot<32768u,"TP residual all-reduce comm/slot out of range");
         }
         const auto& comm=tensors_[comm_idx];
@@ -489,10 +509,12 @@ class StaticGraphBridge {
       if(n.op!=161 && n.op!=172 && n.b!=std::numeric_limits<uint32_t>::max()) {
         last[n.b]=std::max(last[n.b],out);consumed[n.b]=true;
       }
-      if(n.op==147 || n.op==201 || n.op==202) {
+      if(n.op==147 || n.op==201 || n.op==202 || n.op==223) {
         const size_t third=size_t(n.scalar);last[third]=std::max(last[third],out);consumed[third]=true;
-      } else if(n.op==220) {
-        const size_t third=size_t(uint32_t(n.scalar)&511u);last[third]=std::max(last[third],out);consumed[third]=true;
+      } else if(n.op==220 || n.op==222) {
+        const uint32_t code=uint32_t(n.scalar);
+        const size_t third=size_t((code&(1u<<23)) ? (code&8191u) : (code&511u));
+        last[third]=std::max(last[third],out);consumed[third]=true;
       }
     }
     for(size_t i=0;i<tensors_.size();++i)

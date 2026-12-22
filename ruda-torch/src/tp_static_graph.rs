@@ -10,7 +10,7 @@
 //!   single `CudaGraph` (`CUgraphExec`) per GPU with zero CPU barrier synchronization.
 
 use super::*;
-use super::graph_contract::NodeSpec;
+use super::graph_contract::{NodeSpec, decode_tp_residual_scalar};
 use super::static_graph::{NativeStaticGraph, execute_on_worker, synchronize_on_worker};
 use ruda_driver_cuda::peer::{MemoryTicket, PeerBuffer, enable_peer_access};
 use std::sync::{Arc, Condvar, Mutex};
@@ -171,6 +171,224 @@ pub fn tp_oneshot_allreduce_kernel<F: Float + RudaElement>(
     }
 }
 
+#[ruda(launch)]
+pub fn tp_twoshot_allreduce_kernel<F: Float + RudaElement>(
+    input: &Array<F>,
+    residual: &Array<F>,
+    comm: &mut Array<u64>,
+    out: &mut Array<F>,
+    slot: u32,
+    len: u32,
+    #[comptime] has_residual: bool,
+) {
+    let magic = comm[0];
+    let world = comm[1] as u32;
+    let rank = comm[2] as u32;
+    let max_elems = comm[3] as usize;
+    let num_slots = comm[4] as u32;
+    let spin_limit = comm[5] as u32;
+    let flags = comm[7];
+
+    let bid = RUDA_POS_X as usize;
+    let tid = UNIT_POS as usize;
+    let num_ctas = RUDA_COUNT_X as usize;
+    let stride = num_ctas * 256usize;
+
+    let valid = magic == 0x5255_4441_5450_4331u64
+        && world >= 1u32
+        && world <= 8u32
+        && rank < world
+        && slot < num_slots
+        && (len as usize) <= max_elems
+        && (world == 1u32 || (flags & 1u64) != 0u64);
+
+    if !valid {
+        if bid == 0usize && tid == 0usize {
+            comm[6] = comm[6] + 1u64;
+        }
+    } else if world == 1u32 {
+        let mut idx = bid * 256usize + tid;
+        while idx < len as usize {
+            if comptime!(has_residual) {
+                out[idx] = F::cast_from(f32::cast_from(input[idx]) + f32::cast_from(residual[idx]));
+            } else {
+                out[idx] = input[idx];
+            }
+            idx += stride;
+        }
+    } else {
+        let mut shared = SharedMemory::<u32>::new(2usize);
+        let slot_stage_bytes = ((max_elems * 4usize + 255usize) / 256usize * 256usize) as u64;
+        let slot_ctrl = (slot as usize) * 1024usize;
+        let w = world as usize;
+
+        let my_stage = ValuePtr::<f32, GlobalSpace, ReadWrite>::from_native(
+            comm[8usize + rank as usize] + (slot as u64) * slot_stage_bytes,
+        );
+        let mut idx = bid * 256usize + tid;
+        while idx < len as usize {
+            my_stage.offset(idx).store(f32::cast_from(input[idx]));
+            idx += stride;
+        }
+
+        if tid == 0usize {
+            let my_step = ValuePtr::<u32, GlobalSpace, ReadWrite>::from_native(
+                comm[16usize + rank as usize],
+            )
+            .offset(slot_ctrl + bid);
+            let next_gen = my_step.load() + 1u32;
+            my_step.store(next_gen);
+            shared[0] = next_gen;
+            shared[1] = 1u32;
+        }
+        sync_ruda();
+        fence_system();
+
+        // Phase 1 Enter barrier: confirm all peers staged their local shard for this CTA's slice.
+        let gen_val = shared[0];
+        if tid < w {
+            let peer_ctrl = comm[16usize + tid];
+            ValuePtr::<Atomic<u32>, GlobalSpace, ReadWrite>::from_native(peer_ctrl)
+                .offset(slot_ctrl + 64usize + bid * 8usize + rank as usize)
+                .atomic_store(gen_val);
+
+            let my_enter = ValuePtr::<Atomic<u32>, GlobalSpace, ReadWrite>::from_native(
+                comm[16usize + rank as usize],
+            )
+            .offset(slot_ctrl + 64usize + bid * 8usize + tid);
+            let mut spins = 0u32;
+            let mut seen = my_enter.atomic_load();
+            while seen != gen_val && spins < spin_limit {
+                spins += 1u32;
+                seen = my_enter.atomic_load();
+            }
+            if seen != gen_val {
+                shared[1] = 0u32;
+            }
+        }
+        sync_ruda();
+        fence_system();
+
+        // Compute contiguous local element count owned by CTA `bid`.
+        let total_len = len as usize;
+        let total_full_blks = total_len / 256usize;
+        let rem = total_len % 256usize;
+        let mut full_for_bid = 0usize;
+        if bid < total_full_blks {
+            full_for_bid = (total_full_blks - 1usize - bid) / num_ctas + 1usize;
+        }
+        let mut tail_for_bid = 0usize;
+        if rem > 0usize && (total_full_blks % num_ctas) == bid {
+            tail_for_bid = rem;
+        }
+        let my_elems = full_for_bid * 256usize + tail_for_bid;
+        let chunk_elems = (my_elems + w - 1usize) / w;
+
+        // Shot 1 (Reduce-Scatter): rank `r` reduces ONLY chunk `r` in-place into `my_stage`.
+        if shared[1] != 0u32 && my_elems > 0usize && chunk_elems > 0usize {
+            let chunk_start = (rank as usize) * chunk_elems;
+            let mut chunk_end = chunk_start + chunk_elems;
+            if chunk_end > my_elems {
+                chunk_end = my_elems;
+            }
+            let mut local_idx = chunk_start + tid;
+            while local_idx < chunk_end {
+                let local_blk = local_idx / 256usize;
+                let lane = local_idx % 256usize;
+                let g_idx = (bid + local_blk * num_ctas) * 256usize + lane;
+                let mut acc = 0.0f32;
+                let mut peer = 0usize;
+                while peer < w {
+                    let peer_ptr = ValuePtr::<f32, GlobalSpace>::from_native(
+                        comm[8usize + peer] + (slot as u64) * slot_stage_bytes,
+                    );
+                    acc += peer_ptr.offset(g_idx).load();
+                    peer += 1usize;
+                }
+                my_stage.offset(g_idx).store(acc);
+                local_idx += 256usize;
+            }
+        }
+        sync_ruda();
+        fence_system();
+
+        // Phase 2 Mid barrier: confirm each rank completed Reduce-Scatter on its owned chunk.
+        if shared[1] != 0u32 && tid < w {
+            let peer_ctrl = comm[16usize + tid];
+            ValuePtr::<Atomic<u32>, GlobalSpace, ReadWrite>::from_native(peer_ctrl)
+                .offset(slot_ctrl + 576usize + bid * 8usize + rank as usize)
+                .atomic_store(gen_val);
+
+            let my_mid = ValuePtr::<Atomic<u32>, GlobalSpace, ReadWrite>::from_native(
+                comm[16usize + rank as usize],
+            )
+            .offset(slot_ctrl + 576usize + bid * 8usize + tid);
+            let mut spins = 0u32;
+            let mut seen = my_mid.atomic_load();
+            while seen != gen_val && spins < spin_limit {
+                spins += 1u32;
+                seen = my_mid.atomic_load();
+            }
+            if seen != gen_val {
+                shared[1] = 0u32;
+            }
+        }
+        sync_ruda();
+        fence_system();
+
+        // Shot 2 (All-Gather + optional fused Residual): 1 remote P2P read per element!
+        if shared[1] != 0u32 && my_elems > 0usize && chunk_elems > 0usize {
+            let mut local_idx = tid;
+            while local_idx < my_elems {
+                let owner_peer = local_idx / chunk_elems;
+                let local_blk = local_idx / 256usize;
+                let lane = local_idx % 256usize;
+                let g_idx = (bid + local_blk * num_ctas) * 256usize + lane;
+                let owner_ptr = ValuePtr::<f32, GlobalSpace>::from_native(
+                    comm[8usize + owner_peer] + (slot as u64) * slot_stage_bytes,
+                );
+                let reduced = F::cast_from(owner_ptr.offset(g_idx).load());
+                if comptime!(has_residual) {
+                    out[g_idx] =
+                        F::cast_from(f32::cast_from(reduced) + f32::cast_from(residual[g_idx]));
+                } else {
+                    out[g_idx] = reduced;
+                }
+                local_idx += 256usize;
+            }
+        }
+        sync_ruda();
+        fence_system();
+
+        // Phase 3 Exit barrier: ensure all peers read reduced chunks before next replay overwrites stage.
+        if shared[1] != 0u32 && tid < w {
+            let peer_ctrl = comm[16usize + tid];
+            ValuePtr::<Atomic<u32>, GlobalSpace, ReadWrite>::from_native(peer_ctrl)
+                .offset(slot_ctrl + 320usize + bid * 8usize + rank as usize)
+                .atomic_store(gen_val);
+
+            let my_exit = ValuePtr::<Atomic<u32>, GlobalSpace, ReadWrite>::from_native(
+                comm[16usize + rank as usize],
+            )
+            .offset(slot_ctrl + 320usize + bid * 8usize + tid);
+            let mut spins = 0u32;
+            let mut seen = my_exit.atomic_load();
+            while seen != gen_val && spins < spin_limit {
+                spins += 1u32;
+                seen = my_exit.atomic_load();
+            }
+            if seen != gen_val {
+                shared[1] = 0u32;
+            }
+        }
+        sync_ruda();
+
+        if tid == 0usize && shared[1] == 0u32 {
+            comm[6] = comm[6] + 1u64;
+        }
+    }
+}
+
 pub(super) fn prepare_graph_node(
     state_client: &ComputeClient<CudaRuntime>,
     ts: &[View],
@@ -179,12 +397,11 @@ pub(super) fn prepare_graph_node(
 ) -> PreparedKernel<CudaRuntime> {
     let input = &ts[n.a as usize];
     let out = &ts[output];
-    let (has_residual, residual, comm, slot) = if n.op == 219 {
+    let two_shot = n.op == 221 || n.op == 222;
+    let (has_residual, residual, comm, slot) = if n.op == 219 || n.op == 221 {
         (false, input, &ts[n.b as usize], n.scalar as u32)
     } else {
-        let code = n.scalar as u32;
-        let comm_idx = (code & 511) as usize;
-        let slot_id = code >> 9;
+        let (slot_id, comm_idx) = decode_tp_residual_scalar(n.scalar);
         (true, &ts[n.b as usize], &ts[comm_idx], slot_id)
     };
     assert_eq!(comm.dtype, 4, "TP comm descriptor must be int64");
@@ -195,19 +412,36 @@ pub(super) fn prepare_graph_node(
     let block = RudaDim::new_1d(BLOCK_THREADS);
     macro_rules! prep {
         ($ty:ty) => {
-            unsafe {
-                tp_oneshot_allreduce_kernel::prepare::<$ty, CudaRuntime>(
-                    state_client,
-                    grid,
-                    block,
-                    input.array_arg(),
-                    residual.array_arg(),
-                    comm.array_arg(),
-                    out.array_arg(),
-                    slot,
-                    len,
-                    has_residual,
-                )
+            if two_shot {
+                unsafe {
+                    tp_twoshot_allreduce_kernel::prepare::<$ty, CudaRuntime>(
+                        state_client,
+                        grid,
+                        block,
+                        input.array_arg(),
+                        residual.array_arg(),
+                        comm.array_arg(),
+                        out.array_arg(),
+                        slot,
+                        len,
+                        has_residual,
+                    )
+                }
+            } else {
+                unsafe {
+                    tp_oneshot_allreduce_kernel::prepare::<$ty, CudaRuntime>(
+                        state_client,
+                        grid,
+                        block,
+                        input.array_arg(),
+                        residual.array_arg(),
+                        comm.array_arg(),
+                        out.array_arg(),
+                        slot,
+                        len,
+                        has_residual,
+                    )
+                }
             }
         };
     }

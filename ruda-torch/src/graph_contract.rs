@@ -3,7 +3,18 @@
 
 pub const MAX_NODES: usize = 256;
 pub const MAX_TENSORS: usize = 512;
+pub const LARGE_MAX_NODES: usize = 4096;
+pub const LARGE_MAX_TENSORS: usize = 8192;
 pub const NO_WEIGHT: u32 = u32::MAX;
+
+pub fn decode_tp_residual_scalar(scalar: f32) -> (u32, usize) {
+    let code = scalar as u32;
+    if (code & (1 << 23)) != 0 {
+        ((code >> 13) & 1023, (code & 8191) as usize)
+    } else {
+        (code >> 9, (code & 511) as usize)
+    }
+}
 pub const COPY: u32 = 0;
 pub const ADD: u32 = 1;
 pub const MUL: u32 = 2;
@@ -87,9 +98,9 @@ fn scalar_fits(dtype:u32,value:f32)->bool {
 }
 
 pub fn validate(tensors: &[TensorSpec<'_>], nodes: &[NodeSpec], inputs: usize) -> Result<(), String> {
-    if nodes.is_empty() || nodes.len() > MAX_NODES
-        || tensors.len() > MAX_TENSORS || inputs.checked_add(nodes.len()) != Some(tensors.len()) {
-        return Err("static graph requires 1..256 nodes and one logical output per node (max 512 tensors)".into());
+    if nodes.is_empty() || nodes.len() > LARGE_MAX_NODES
+        || tensors.len() > LARGE_MAX_TENSORS || inputs.checked_add(nodes.len()) != Some(tensors.len()) {
+        return Err("static graph requires 1..4096 nodes and one logical output per node (max 8192 tensors)".into());
     }
     for t in tensors {
         if (t.dtype > 8 && !matches!(t.dtype,12|13|15)) || t.shape.len() > 8 || t.shape.len() != t.strides.len() {
@@ -117,19 +128,45 @@ pub fn validate(tensors: &[TensorSpec<'_>], nodes: &[NodeSpec], inputs: usize) -
         if (matches!(a.dtype,12|13|15) || matches!(out.dtype,12|13|15)) && !matches!(n.op,0|112..=115|218) {
             return Err("FP8 graph storage requires explicit cast or layout operations".into());
         }
-        if (!matches!(n.op,114|147..=161|164..=167|172|218) && a.dtype != out.dtype) || (!matches!(n.op, 7 | 30 | 57 | 104 | 105 | 112..=124 | 134..=173 | 183 | 184 | 189..=200 | 203..=209 | 211..=217) && a.shape != out.shape) {
+        if (!matches!(n.op,114|147..=161|164..=167|172|218) && a.dtype != out.dtype) || (!matches!(n.op, 7 | 30 | 57 | 104 | 105 | 112..=124 | 134..=173 | 183 | 184 | 189..=200 | 203..=209 | 211..=217 | 223) && a.shape != out.shape) {
             return Err("static graph output shape/dtype mismatch".into());
         }
         if (a.dtype>2 || out.dtype>2) && !matches!(n.op,0|112..=115|134..=136|140..=172|193|212..=216|218) {
             return Err("nonfloating graph tensors require a storage/layout/indexing operation".into());
         }
         match n.op {
-            219 | 220 => {
+            223 => {
+                if n.b as usize >= out_index || a.dtype > 2 || a.shape.len() != 4 || a.shape.contains(&0)
+                    || a.shape[3] == 0 || a.shape[3] > 256 || out.shape != [1]
+                    || !n.scalar.is_finite() || n.scalar < 0.0 || n.scalar.fract() != 0.0 || n.scalar >= 8192.0 {
+                    return Err("invalid paged_kv_write graph operands".into());
+                }
+                let v_new = &tensors[n.b as usize];
+                let desc_idx = n.scalar as usize;
+                if v_new.shape != a.shape || v_new.dtype != a.dtype || desc_idx >= out_index {
+                    return Err("paged_kv_write k_new/v_new or kv_desc mismatch".into());
+                }
+                let kv_desc = &tensors[desc_idx];
+                if kv_desc.dtype != 4 || kv_desc.shape != [16] {
+                    return Err("paged_kv_write requires a 16-word int64 KV pool descriptor".into());
+                }
+            }
+            224 => {
+                if n.b as usize >= out_index || a.dtype > 2 || a.shape.len() != 4 || a.shape.contains(&0)
+                    || a.shape[3] == 0 || a.shape[3] > 256 || !n.scalar.is_finite() || n.scalar <= 0.0 {
+                    return Err("invalid paged_decode_attention graph operands or scale".into());
+                }
+                let kv_desc = &tensors[n.b as usize];
+                if kv_desc.dtype != 4 || kv_desc.shape != [16] {
+                    return Err("paged_decode_attention requires a 16-word int64 KV pool descriptor".into());
+                }
+            }
+            219..=222 => {
                 if n.b as usize >= out_index || a.dtype > 2 || a.shape.contains(&0)
                     || !n.scalar.is_finite() || n.scalar < 0.0 || n.scalar.fract() != 0.0 {
                     return Err("invalid TP all-reduce graph input or slot encoding".into());
                 }
-                let comm_idx = if n.op == 219 {
+                let comm_idx = if n.op == 219 || n.op == 221 {
                     if n.scalar >= 32768.0 {
                         return Err("TP all-reduce slot out of range".into());
                     }
@@ -142,9 +179,7 @@ pub fn validate(tensors: &[TensorSpec<'_>], nodes: &[NodeSpec], inputs: usize) -
                     if residual.shape != a.shape || residual.dtype != a.dtype {
                         return Err("TP residual all-reduce operand shape/dtype mismatch".into());
                     }
-                    let code = n.scalar as u32;
-                    let c_idx = (code & 511) as usize;
-                    let slot = code >> 9;
+                    let (slot, c_idx) = decode_tp_residual_scalar(n.scalar);
                     if c_idx >= out_index || slot >= 32768 {
                         return Err("TP residual all-reduce comm/slot out of range".into());
                     }

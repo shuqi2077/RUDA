@@ -227,6 +227,9 @@ def multi_gpu_bridge():
     pkg._C = cpp
     pkg._graph_available = True
     pkg._graph_tp_available = True
+    pkg._graph_tp_twoshot_available = True
+    pkg._graph_scale_available = True
+    pkg._graph_paged_kv_available = True
     pkg._graph_layout_available = True
     pkg._graph_index_available = True
     pkg._graph_matmul_layout_available = True
@@ -248,11 +251,12 @@ def multi_gpu_bridge():
     )
     graph_mod = importlib.import_module(pkg_name + "._graph")
     tp_mod = importlib.import_module(pkg_name + ".tp_static_graph")
-    return cpp, state, graph_mod, tp_mod
+    paged_mod = importlib.import_module(pkg_name + ".paged_tp_engine")
+    return cpp, state, graph_mod, tp_mod, paged_mod
 
 
 def test_static_graph_multi_gpu_scoping_and_mixed_device_rejection(multi_gpu_bridge):
-    cpp, state, graph_mod, _ = multi_gpu_bridge
+    cpp, state, graph_mod, _, _ = multi_gpu_bridge
     assert cpp.device_count() == 2
     assert cpp.current_device() == 0
 
@@ -276,7 +280,7 @@ def test_static_graph_multi_gpu_scoping_and_mixed_device_rejection(multi_gpu_bri
 
 
 def test_multi_device_tp_decode_graph_builds_and_replays_across_two_gpus(multi_gpu_bridge):
-    _, state, _, tp_mod = multi_gpu_bridge
+    _, state, _, tp_mod, _ = multi_gpu_bridge
     hidden = 16
     inter = 32
     layer = tp_mod.TensorParallelLayerWeights(
@@ -324,6 +328,88 @@ def test_multi_device_tp_decode_graph_builds_and_replays_across_two_gpus(multi_g
         engine.synchronize()
         assert 1 in state.tp_runner_calls
         assert 3 in state.tp_runner_calls
+
+    assert len(state.tp_runners) == before_runners
+    assert len(state.tp_channels) == 0
+
+
+def test_bucketing_paged_tp_engine_32_layers_shared_arena_and_async_overlap(multi_gpu_bridge):
+    cpp, state, _, tp_mod, paged_mod = multi_gpu_bridge
+    assert cpp.graph_tp_api_version == 2
+    assert cpp.graph_scale_api_version == 1
+    assert cpp.graph_paged_kv_api_version == 1
+
+    # 32 Transformer layers -> > 600 native graph nodes per bucket, proving C++ 4096-node scaling!
+    hidden = 16
+    inter = 32
+    num_layers = 32
+    layers = [
+        tp_mod.TensorParallelLayerWeights(
+            input_norm_weight=torch.ones(hidden, dtype=torch.bfloat16),
+            q_proj_weight=torch.ones(hidden, hidden, dtype=torch.bfloat16),
+            k_proj_weight=torch.ones(hidden, hidden, dtype=torch.bfloat16),
+            v_proj_weight=torch.ones(hidden, hidden, dtype=torch.bfloat16),
+            o_proj_weight=torch.ones(hidden, hidden, dtype=torch.bfloat16),
+            post_attention_norm_weight=torch.ones(hidden, dtype=torch.bfloat16),
+            gate_proj_weight=torch.ones(inter, hidden, dtype=torch.bfloat16),
+            up_proj_weight=torch.ones(inter, hidden, dtype=torch.bfloat16),
+            down_proj_weight=torch.ones(hidden, inter, dtype=torch.bfloat16),
+        )
+        for _ in range(num_layers)
+    ]
+    final_norm = torch.ones(hidden, dtype=torch.bfloat16)
+    lm_head = torch.ones(24, hidden, dtype=torch.bfloat16)
+
+    before_runners = len(state.tp_runners)
+    with paged_mod.BucketingPagedTpDecodeEngine(
+        layers,
+        num_heads=2,
+        num_kv_heads=2,
+        head_dim=8,
+        batch_buckets=(1, 2, 4),
+        seq_len=1,
+        num_pages=32,
+        page_size=4,
+        max_seq_len=64,
+        final_norm_weight=final_norm,
+        lm_head_weight=lm_head,
+        devices=[0, 1],
+        twoshot_threshold=32,  # B=1,2 (16,32 elems) -> oneshot (220); B=4 (64 elems) -> twoshot (222)!
+    ) as engine:
+        info = engine.info
+        assert info["world_size"] == 2
+        assert info["buckets"] == (1, 2, 4)
+        assert info["bucket_allreduce_modes"] == {1: "oneshot", 2: "oneshot", 4: "twoshot"}
+        assert info["nodes_per_bucket"][4] > 600
+        # Both ruda:0 and ruda:1 share a fixed slab pool across all 3 buckets!
+        assert len(info["shared_workspace_bytes_per_rank"]) == 2
+        assert info["shared_workspace_bytes_per_rank"][0] == info["shared_workspace_bytes_per_rank"][1]
+        assert info["shared_workspace_bytes_per_rank"][0] > 0
+
+        # Verify C++ StaticGraphBridge accepted op 220 (One-Shot), op 222 (Two-Shot), op 223, and op 224!
+        all_captured_ops = {op for g in state.graphs.values() for op, _, _, _ in g["nodes"]}
+        assert {220, 222, 223, 224}.issubset(all_captured_ops)
+
+        # Allocate 3 sequences and exercise async overlap submit_step() -> wait() across dynamic batch sizes!
+        engine.kv_pool.allocate_sequence(10, initial_tokens=3)
+        engine.kv_pool.allocate_sequence(20, initial_tokens=5)
+        engine.kv_pool.allocate_sequence(30, initial_tokens=1)
+
+        # B=1 -> selects bucket 1
+        pending1 = engine.submit_step(torch.zeros((1, 1, hidden), dtype=torch.bfloat16), [10])
+        assert pending1.bucket_batch_size == 1
+        out1 = pending1.wait()
+        assert out1.shape == (1, 1, 24) and out1.device == torch.device("ruda:0")
+
+        # B=3 -> selects bucket 4 (zero-padding row 3 with seq_len=0!)
+        pending3 = engine.submit_step(torch.zeros((3, 1, hidden), dtype=torch.bfloat16), [10, 20, 30])
+        assert pending3.bucket_batch_size == 4 and pending3.active_batch == 3
+        out3 = pending3.wait()
+        assert out3.shape == (3, 1, 24) and out3.device == torch.device("ruda:0")
+
+        assert engine.kv_pool.sequence_length(10) == 5
+        assert engine.kv_pool.sequence_length(20) == 6
+        assert engine.kv_pool.sequence_length(30) == 2
 
     assert len(state.tp_runners) == before_runners
     assert len(state.tp_channels) == 0

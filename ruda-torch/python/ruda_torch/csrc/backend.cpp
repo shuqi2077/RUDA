@@ -1403,7 +1403,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     .def_property_readonly("edge_count",&StaticGraphBridge::edge_count)
     .def_property_readonly("stream_id",&StaticGraphBridge::stream_id)
     .def_property_readonly("device_index",[](const StaticGraphBridge& g){return static_cast<int64_t>(g.device_index());});
-  m.attr("graph_tp_api_version") = 1;
+  m.attr("graph_tp_api_version") = 2;
+  m.attr("graph_scale_api_version") = 1;
+  m.attr("graph_paged_kv_api_version") = 1;
   m.attr("tp_graph_api_version") = 1;
   m.def("initialize_tp_graph", [](uintptr_t channel_fn, uintptr_t runner_fn) {
     TORCH_CHECK(allocate_native && channel_fn && runner_fn && !tp_channel_native && !tp_runner_native,

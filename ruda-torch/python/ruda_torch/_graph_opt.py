@@ -10,7 +10,21 @@ from dataclasses import dataclass
 from itertools import permutations
 import math
 
-from ._graph_spec import GraphOp, Layout, NO_WEIGHT, TensorSpec, plan_layout, DTYPE_BYTES, bmm_layout_variants, MAX_NODES, MAX_TENSORS
+from ._graph_spec import (
+    GraphOp,
+    LARGE_MAX_NODES,
+    LARGE_MAX_TENSORS,
+    Layout,
+    MAX_NODES,
+    MAX_TENSORS,
+    NO_WEIGHT,
+    TP_COLLECTIVE_CODES,
+    TensorSpec,
+    bmm_layout_variants,
+    decode_tp_residual_scalar,
+    plan_layout,
+    DTYPE_BYTES,
+)
 
 
 @dataclass(frozen=True)
@@ -46,7 +60,11 @@ def _prune(nodes: tuple[GraphOp, ...], outputs: tuple[str, ...]):
     retained = []
     eliminated = []
     for node in reversed(nodes):
-        if node.output not in needed and node.kind not in ('tp_all_reduce', 'tp_residual_all_reduce'):
+        if (
+            node.output not in needed
+            and node.kind not in TP_COLLECTIVE_CODES
+            and node.kind != 'paged_kv_write'
+        ):
             eliminated.append(node.output)
             continue
         retained.append(node)
@@ -553,7 +571,15 @@ def plan_storage(layout: Layout, *, reuse: bool = False) -> tuple[int, ...]:
     for i in range(len(layout.scalars)):
         out = layout.inputs + i
         op, a, b = layout.words[3*i:3*i+3]
-        for value in ((a,) if op in (161,172) else (a,b,int(layout.scalars[i])) if op in (147,201,202) else (a,b,int(layout.scalars[i])&511) if op==220 else (a,b)):
+        if op in (161, 172):
+            used_vals = (a,)
+        elif op in (147, 201, 202, 223):
+            used_vals = (a, b, int(layout.scalars[i]))
+        elif op in (220, 222):
+            used_vals = (a, b, decode_tp_residual_scalar(layout.scalars[i])[1])
+        else:
+            used_vals = (a, b)
+        for value in used_vals:
             if value != NO_WEIGHT:
                 last[value] = max(last[value], out)
                 consumed.add(value)
@@ -577,11 +603,13 @@ def plan_storage(layout: Layout, *, reuse: bool = False) -> tuple[int, ...]:
 
 
 def prepare_plan(inputs: Mapping[str, TensorSpec], nodes: Sequence[GraphOp], outputs=None,
-                 *, optimize: bool = False, reuse_workspace: bool = False,layout_api=0,empty_api=0,root_api=0,matmul_layout_api=0,rotary_api=0,product_reduce_api=0,abs_extremum_api=0,group_mask_api=0) -> ExecutionPlan:
+                 *, optimize: bool = False, reuse_workspace: bool = False,layout_api=0,empty_api=0,root_api=0,matmul_layout_api=0,rotary_api=0,product_reduce_api=0,abs_extremum_api=0,group_mask_api=0,scale_api=0) -> ExecutionPlan:
     if type(optimize) is not bool or type(reuse_workspace) is not bool:
         raise TypeError('optimizer options must be booleans')
+    max_nodes = LARGE_MAX_NODES if scale_api else MAX_NODES
+    max_tensors = LARGE_MAX_TENSORS if scale_api else MAX_TENSORS
     nodes = tuple(nodes)
-    original = plan_layout(inputs, nodes, outputs,layout_api=layout_api,empty_api=empty_api,root_api=root_api)
+    original = plan_layout(inputs, nodes, outputs,layout_api=layout_api,empty_api=empty_api,root_api=root_api,scale_api=scale_api)
     public_names = tuple(original.names[i] for i in original.output_indices)
     original_count = len(nodes)
     eliminated = fused = ()
@@ -613,7 +641,7 @@ def prepare_plan(inputs: Mapping[str, TensorSpec], nodes: Sequence[GraphOp], out
                     candidate, selected = _sink_index_casts(candidate, public_names, specs)
                 candidate, casts = _lift_matmul_layout_casts(candidate, public_names, specs)
                 candidate, layouts = _fuse_layout_matmul(candidate, public_names, specs)
-                if len(candidate)<=MAX_NODES and len(inputs)+len(candidate)<=MAX_TENSORS:
+                if len(candidate)<=max_nodes and len(inputs)+len(candidate)<=max_tensors:
                     nodes=candidate
                     eliminated+=tuple(name for name in (*selected,*casts,*layouts) if name in original.names)
             if matmul_layout_api>=4:
@@ -623,7 +651,7 @@ def prepare_plan(inputs: Mapping[str, TensorSpec], nodes: Sequence[GraphOp], out
             eliminated += transposes
             if matmul_layout_api>=6:
                 nodes=_schedule_matmul_casts(nodes,public_names)
-    layout = plan_layout(inputs, nodes, public_names,layout_api=layout_api,empty_api=empty_api,root_api=root_api)
+    layout = plan_layout(inputs, nodes, public_names,layout_api=layout_api,empty_api=empty_api,root_api=root_api,scale_api=scale_api)
     roots = plan_storage(layout, reuse=reuse_workspace)
     return ExecutionPlan(layout, nodes, roots, original_count,
                          original.workspace_bytes, eliminated, fused)

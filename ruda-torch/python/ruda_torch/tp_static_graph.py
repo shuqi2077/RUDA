@@ -299,11 +299,14 @@ class MultiDeviceStaticGraph:
         reuse_workspace: bool = True,
         infer_dependencies: bool = False,
         track_completion: bool = False,
+        workspace_pools: Sequence[Any] | None = None,
     ) -> "MultiDeviceStaticGraph":
         from ._graph import StaticGraph
 
         if not 1 <= len(per_rank_inputs) <= 8:
             raise ValueError("build_symmetric requires 1..8 rank input mappings")
+        if workspace_pools is not None and len(workspace_pools) != len(per_rank_inputs):
+            raise ValueError("workspace_pools length must match per_rank_inputs")
         graphs = []
         try:
             for rank, rank_inputs in enumerate(per_rank_inputs):
@@ -314,6 +317,7 @@ class MultiDeviceStaticGraph:
                     merged[comm_input_name] = communicator.comm_tensor(rank)
                 rank_nodes = nodes(rank) if callable(nodes) else nodes
                 dev = next(iter(merged.values())).device
+                pool = workspace_pools[rank] if workspace_pools is not None else None
                 graphs.append(
                     StaticGraph(
                         merged,
@@ -324,6 +328,7 @@ class MultiDeviceStaticGraph:
                         infer_dependencies=infer_dependencies,
                         track_completion=track_completion,
                         device=dev,
+                        workspace_pool=pool,
                     )
                 )
             return cls(graphs, communicator=communicator)

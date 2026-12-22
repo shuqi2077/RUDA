@@ -26,6 +26,7 @@ mod graph_factory;
 mod layout_tiled;
 mod static_graph;
 mod tp_static_graph;
+mod paged_graph;
 mod operation_graph;
 mod operation_pointwise;
 mod operation_transform;

@@ -1,12 +1,86 @@
 """Native fixed-address subgraphs with opt-in first-order training support."""
 from collections.abc import Mapping
+import math
 from threading import RLock
 import torch
 import sys
 from . import _C
 from .device_api import is_valid_ruda_tensor_device, normalize_device_index, query_device_count
-from ._graph_spec import GraphOp, TensorSpec, MATH_BINARY_CODES, MATH_SCALAR_CODES, INDEX_CODES, TRANSFORM_CODES, PREDICATE_CODES, FACTORY_CODES, MASK_CODES, FP8_DTYPES
+from ._graph_spec import DTYPE_BYTES, GraphOp, TensorSpec, MATH_BINARY_CODES, MATH_SCALAR_CODES, INDEX_CODES, TRANSFORM_CODES, PREDICATE_CODES, FACTORY_CODES, MASK_CODES, FP8_DTYPES
 from ._graph_opt import prepare_plan
+
+
+def _contiguous_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
+    if not shape:
+        return ()
+    strides = [1] * len(shape)
+    running = 1
+    for idx in range(len(shape) - 1, -1, -1):
+        strides[idx] = running
+        running *= max(int(shape[idx]), 1)
+    return tuple(strides)
+
+
+class GraphWorkspacePool:
+    """Reusable per-device workspace slab pool shared across non-concurrent StaticGraph buckets.
+
+    Each distinct storage root slot inside a single ``StaticGraph`` acquires its own
+    dedicated ``StorageImpl`` slab (preserving ``StaticGraph``'s strict no-alias-within-graph
+    safety contract), while different batch-size bucket ``StaticGraph``s reuse the exact
+    same physical GPU slabs so total workspace VRAM equals ``1x`` max-bucket workspace.
+    """
+
+    def __init__(self, device):
+        count = query_device_count(_C)
+        dev_idx = normalize_device_index(device, allow_none=False, count=count, c_ext=_C)
+        self.device = torch.device('ruda', dev_idx)
+        self._slabs: list[torch.Tensor] = []
+        self._lock = RLock()
+        self._closed = False
+
+    def acquire_slot(self, slot_index: int, shape: tuple[int, ...], dtype_name: str) -> torch.Tensor:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError('GraphWorkspacePool is closed')
+            elem_bytes = DTYPE_BYTES[dtype_name]
+            numel = math.prod(shape)
+            nbytes = numel * elem_bytes
+            alloc_bytes = max(((nbytes + 255) // 256) * 256, 256)
+            while len(self._slabs) <= slot_index:
+                self._slabs.append(torch.empty((0,), dtype=torch.uint8, device=self.device))
+            slab = self._slabs[slot_index]
+            if slab.numel() < alloc_bytes:
+                slab = torch.empty((alloc_bytes,), dtype=torch.uint8, device=self.device)
+                self._slabs[slot_index] = slab
+            torch_dtype = getattr(torch, dtype_name)
+            if nbytes == 0:
+                return slab.as_strided((0,), (1,), 0).view(torch_dtype).as_strided(
+                    shape, _contiguous_strides(shape), 0
+                )
+            raw = slab.as_strided((nbytes,), (1,), 0)
+            typed = raw.view(torch_dtype)
+            return typed.as_strided(shape, _contiguous_strides(shape), 0)
+
+    @property
+    def num_slabs(self) -> int:
+        with self._lock:
+            return len(self._slabs)
+
+    @property
+    def reserved_bytes(self) -> int:
+        with self._lock:
+            return sum(int(s.numel()) for s in self._slabs)
+
+    def close(self) -> None:
+        with self._lock:
+            self._slabs.clear()
+            self._closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
 
 class StaticGraph:
     """Prepare once, update input CONTENTS, replay into reused native outputs.
@@ -46,7 +120,8 @@ class StaticGraph:
         return compile(model, **options)
 
     def __init__(self, inputs, nodes, *, outputs=None, infer_dependencies=False,
-                 track_completion=False, optimize=False, reuse_workspace=False, training=False, device=None):
+                 track_completion=False, optimize=False, reuse_workspace=False, training=False,
+                 device=None, workspace_pool: GraphWorkspacePool | None = None):
         from . import _graph_available
         if not _graph_available:
             raise RuntimeError('native static graph API unavailable; rebuild Rust and C++ extensions')
@@ -78,18 +153,29 @@ class StaticGraph:
         layout_api=int(getattr(sys.modules[__package__],'_graph_layout_available',False))
         empty_api=int(getattr(sys.modules[__package__],'_graph_empty_available',False))
         root_api=int(getattr(sys.modules[__package__],'_graph_root_available',False))
+        scale_api=int(getattr(sys.modules[__package__],'_graph_scale_available',False))
         native=getattr(sys.modules[__package__],'_native',None)
         matmul_version=getattr(native,'ruda_torch_graph_matmul_layout_api_version',None)
         matmul_layout_api=min(getattr(_C,'graph_matmul_layout_api_version',0),
                               matmul_version() if matmul_version is not None else 0,6)
         plan=prepare_plan(metadata,nodes,outputs,optimize=optimize,reuse_workspace=reuse_workspace,
-                          layout_api=layout_api,empty_api=empty_api,root_api=root_api,
+                          layout_api=layout_api,empty_api=empty_api,root_api=root_api,scale_api=scale_api,
                           matmul_layout_api=matmul_layout_api if not training else 0,
                           rotary_api=int(not training and getattr(sys.modules[__package__],'_graph_rotary_available',False)),
                           product_reduce_api=int(not training and getattr(sys.modules[__package__],'_graph_product_reduce_available',False)),
                           abs_extremum_api=int(not training and getattr(sys.modules[__package__],'_graph_abs_extremum_available',False)),
                           group_mask_api=int(not training and getattr(sys.modules[__package__],'_graph_group_mask_available',False)))
         layout=plan.layout
+        if any(code in (223,224) for code in layout.words[::3]):
+            if not getattr(sys.modules[__package__],'_graph_paged_kv_available',False):
+                raise RuntimeError('native graph paged KV API 1 required; rebuild Rust and C++ extensions')
+            if training:
+                raise ValueError('paged KV decode graph nodes are inference-only')
+        if any(code in (221,222) for code in layout.words[::3]):
+            if not getattr(sys.modules[__package__],'_graph_tp_twoshot_available',False):
+                raise RuntimeError('native graph TP two-shot all-reduce API 2 required; rebuild Rust and C++ extensions')
+            if training:
+                raise ValueError('TP all-reduce graph nodes are inference-only')
         if any(code in (219,220) for code in layout.words[::3]):
             if not getattr(sys.modules[__package__],'_graph_tp_available',False):
                 raise RuntimeError('native graph TP all-reduce API 1 required; rebuild Rust and C++ extensions')
@@ -169,13 +255,26 @@ class StaticGraph:
         self._training=training
         self._replay_lock=RLock()
         # Native handles are fixed-address detached views, not new allocations.
+        if workspace_pool is not None:
+            if not isinstance(workspace_pool, GraphWorkspacePool):
+                raise TypeError('workspace_pool must be a GraphWorkspacePool')
+            if training:
+                raise ValueError('workspace_pool is supported for inference StaticGraph only')
+            if workspace_pool.device != device:
+                raise ValueError('workspace_pool device does not match StaticGraph device')
         tensors=[t.detach() for t in self._inputs] if training else list(self._inputs)
         self._device=device
+        self._workspace_pool=workspace_pool
+        pool_slot=0
         for i in range(layout.inputs,len(layout.specs)):
             spec=layout.specs[i]
             root=plan.storage_roots[i]
             if root==i:
-                tensors.append(torch.empty(spec.shape,dtype=getattr(torch,spec.dtype),device=device))
+                if workspace_pool is not None:
+                    tensors.append(workspace_pool.acquire_slot(pool_slot, spec.shape, spec.dtype))
+                    pool_slot+=1
+                else:
+                    tensors.append(torch.empty(spec.shape,dtype=getattr(torch,spec.dtype),device=device))
             else:
                 tensors.append(tensors[root])
         self._plan=plan
