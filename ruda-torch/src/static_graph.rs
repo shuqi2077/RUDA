@@ -363,8 +363,8 @@ pub unsafe extern "C" fn ruda_torch_graph(
             assert!(unsafe{(*plan).is_null()},"static graph already built");
             assert!(flags & !3 == 0, "unknown static graph flags");
             assert!(!descriptors.is_null() && !nodes.is_null(), "null static graph build input");
-            assert!((1..=graph_contract::MAX_TENSORS).contains(&tensor_count));
-            assert!((1..=graph_contract::MAX_NODES).contains(&node_count));
+            assert!((1..=graph_contract::LARGE_MAX_TENSORS).contains(&tensor_count));
+            assert!((1..=graph_contract::LARGE_MAX_NODES).contains(&node_count));
             let descriptors=unsafe{crate::abi::slice(descriptors,tensor_count)};
             let nodes=unsafe{crate::abi::slice(nodes,node_count)}.to_vec();
             let tensors:Vec<View>=descriptors.iter().map(|d| unsafe{crate::abi::view(d)}).collect();
