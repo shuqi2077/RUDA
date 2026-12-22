@@ -25,7 +25,6 @@ from typing import Any
 
 import torch
 
-from ._graph import GraphWorkspacePool
 from ._graph_spec import GraphOp
 from .device_api import normalize_device_index, query_device_count
 from .tp_static_graph import (
@@ -639,6 +638,8 @@ class BucketingPagedTpDecodeEngine:
         self._bucket_allreduce_modes: dict[int, str] = {}
 
         try:
+            from ._graph import GraphWorkspacePool
+
             # 1. Shard weights ONCE per rank GPU and share across all batch-size buckets!
             shared_rank_weights: list[dict[str, torch.Tensor]] = []
             for rank, dev_idx in enumerate(communicator.devices):
