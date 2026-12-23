@@ -71,8 +71,8 @@ fn prepare(state_client: &ComputeClient<CudaRuntime>, ts: &[View], n: &NodeSpec,
 {
     if let Some(kernel)=super::graph_factory::prepare(state_client,ts,n,output) {return kernel;}
     if let Some(kernel)=super::graph_reduce::prepare(state_client,ts,n,output) {return kernel;}
-    if matches!(n.op,223|224) {
-        return super::paged_graph::prepare_graph_node(state_client,ts,n,output);
+    if n.op == 223 {
+        return super::paged_graph::prepare_write_node(state_client,ts,n,output);
     }
     if matches!(n.op,219..=222) {
         return super::tp_static_graph::prepare_graph_node(state_client,ts,n,output);
@@ -330,6 +330,14 @@ fn prepare_all(client:&ComputeClient<CudaRuntime>,tensors:&[View],nodes:&[NodeSp
                 super::operation_reduce::prepare_abs_reusing(client,&values,&ints,&reduction_scratch[i])
             } else {super::operation_reduce::prepare_reusing(client,&values,&ints,&reduction_scratch[i])};
             kernels.extend(prepared);reduction_scratch[i]=scratch;i+=1;continue;
+        }
+        if node.op==224 {
+            if tensors[inputs+i].len!=0 {
+                let (prepared,scratch)=super::paged_graph::prepare_attention_reusing(
+                    client,tensors,node,inputs+i,&reduction_scratch[i]);
+                kernels.extend(prepared);reduction_scratch[i]=scratch;
+            }
+            i+=1;continue;
         }
         if let Some(indexed)=indexing.prepare(client,tensors,node,i,inputs,&mut reduction_scratch[i]) {kernels.extend(indexed);}
         else if tensors[inputs+i].len!=0 {kernels.push(prepare(client,tensors,node,inputs+i));}
