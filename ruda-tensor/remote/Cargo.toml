@@ -102,7 +102,7 @@ optional = true
 
 [dependencies.ruda-tensor]
 path = ".."
-version = "0.21.98"
+version = "0.21.99"
 default-features = false
 features = [ "graph", "std", "serde",]
 
