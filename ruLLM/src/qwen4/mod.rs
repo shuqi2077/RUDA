@@ -4,6 +4,7 @@
 //! Host metadata, PLE 3-gram hashing, IQ4_NL decoding, and vocabulary helpers are
 //! always available; GPU execution (`Qwen4Gguf`) is enabled with feature `nvidia`.
 
+#[cfg(feature = "nvidia")]
 use crate::generation::TokenSampler;
 use half::f16;
 use ruda_store::gguf::{GgufModel, GgufValue};
@@ -72,7 +73,8 @@ pub fn decode_iq4_nl_block(block: &[u8; 18]) -> [f32; 32] {
     out
 }
 
-pub(crate) fn decode_iq4_nl_row_into(packed_row: &[u8], out_le_bytes: &mut Vec<u8>) {
+/// Unpack a packed `IQ4_NL` row (multiple of 18 bytes) into little-endian `f32` bytes.
+pub fn decode_iq4_nl_row_into(packed_row: &[u8], out_le_bytes: &mut Vec<u8>) {
     for chunk in packed_row.chunks_exact(18) {
         let block: &[u8; 18] = chunk.try_into().unwrap();
         for val in decode_iq4_nl_block(block) {
@@ -81,8 +83,8 @@ pub(crate) fn decode_iq4_nl_row_into(packed_row: &[u8], out_le_bytes: &mut Vec<u
     }
 }
 
-/// Select the deterministic greedy argmax token ID, breaking ties toward higher indices
-/// identically to the existing `qwen4_gguf` benchmark harness (`a.1 >= b.1 ? a : b` or first max).
+/// Select the deterministic greedy argmax token ID, breaking ties toward the lowest token ID
+/// identically to the `qwen4_gguf` harness (`if a.1 >= b.1 { a } else { b }`).
 pub fn greedy_argmax_token(logits: &[f32]) -> Option<u32> {
     logits
         .iter()
@@ -881,7 +883,8 @@ mod tests {
 
     #[test]
     fn greedy_argmax_matches_harness_tie_rule() {
-        assert_eq!(greedy_argmax_token(&[-1.0, 2.5, 2.5, 0.0]), Some(2));
+        assert_eq!(greedy_argmax_token(&[-1.0, 2.5, 2.5, 0.0]), Some(1));
+        assert_eq!(greedy_argmax_token(&[-1.0, 2.0, 3.5, 0.0]), Some(2));
         assert_eq!(greedy_argmax_token(&[]), None);
     }
 }

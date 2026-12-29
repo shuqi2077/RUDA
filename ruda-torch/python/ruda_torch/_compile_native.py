@@ -441,6 +441,11 @@ def _lower(node):
             scalar = sum(d<<(3*i) for i,d in enumerate(axes))
         return GraphOp(kind,node.name,left,scalar=scalar,shape=tuple(value.shape))
     if kind in ('pow','floor_divide','fmod','remainder','div_mode'):
+        if (not _math_capable() and kind == 'pow' and len(args) == 2 and not kwargs
+                and type(args[1]) in (int, float) and args[1] == 2):
+            source = args[0].meta.get('val')
+            if isinstance(source, torch.Tensor) and source.dtype in (torch.float32, torch.float16, torch.bfloat16):
+                return GraphOp('mul', node.name, left, left)
         if not _math_capable(): return None
         if kind == 'div_mode':
             if len(args) != 2 or set(kwargs)-{'rounding_mode'}: return None
