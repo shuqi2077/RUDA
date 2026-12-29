@@ -35,6 +35,7 @@ mod paged_engine;
 mod paged_kv;
 mod qwen3;
 mod qwen35;
+pub mod qwen4;
 pub mod training;
 #[cfg(feature = "tensor-parallel")]
 pub use deepseek2::parallel::load_huggingface_mla_expert_parallel;

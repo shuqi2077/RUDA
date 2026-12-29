@@ -166,6 +166,11 @@ class StaticGraph:
                           abs_extremum_api=int(not training and getattr(sys.modules[__package__],'_graph_abs_extremum_available',False)),
                           group_mask_api=int(not training and getattr(sys.modules[__package__],'_graph_group_mask_available',False)))
         layout=plan.layout
+        if 225 in layout.words[::3]:
+            if not getattr(sys.modules[__package__],'_graph_paged_rotary_available',False):
+                raise RuntimeError('native graph paged KV rotary API 2 required; rebuild Rust and C++ extensions')
+            if training:
+                raise ValueError('paged KV rotary graph nodes are inference-only')
         if any(code in (223,224) for code in layout.words[::3]):
             if not getattr(sys.modules[__package__],'_graph_paged_kv_available',False):
                 raise RuntimeError('native graph paged KV API 1 required; rebuild Rust and C++ extensions')

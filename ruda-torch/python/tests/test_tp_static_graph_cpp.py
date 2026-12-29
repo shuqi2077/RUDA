@@ -69,7 +69,7 @@ def multi_gpu_bridge():
             ]
 
         d = ct.cast(view_ptr, ct.POINTER(Desc)).contents
-        elem_sizes = {0: 4, 1: 2, 2: 2, 3: 1, 4: 8, 5: 4, 6: 2, 7: 1, 8: 1}
+        elem_sizes = {0: 4, 1: 2, 2: 2, 3: 1, 4: 8, 5: 4, 6: 2, 7: 1, 8: 1, 12: 1, 13: 1, 15: 1}
         count = 1
         for i in range(d.rank):
             count *= d.shape[i]
@@ -230,6 +230,8 @@ def multi_gpu_bridge():
     pkg._graph_tp_twoshot_available = True
     pkg._graph_scale_available = True
     pkg._graph_paged_kv_available = True
+    pkg._graph_paged_rotary_available = True
+    pkg._graph_fp8_available = True
     pkg._graph_layout_available = True
     pkg._graph_index_available = True
     pkg._graph_matmul_layout_available = True
@@ -337,7 +339,7 @@ def test_bucketing_paged_tp_engine_32_layers_shared_arena_and_async_overlap(mult
     cpp, state, _, tp_mod, paged_mod = multi_gpu_bridge
     assert cpp.graph_tp_api_version == 2
     assert cpp.graph_scale_api_version == 1
-    assert cpp.graph_paged_kv_api_version == 1
+    assert cpp.graph_paged_kv_api_version == 2
 
     # 32 Transformer layers -> > 600 native graph nodes per bucket, proving C++ 4096-node scaling!
     hidden = 16
@@ -413,3 +415,74 @@ def test_bucketing_paged_tp_engine_32_layers_shared_arena_and_async_overlap(mult
 
     assert len(state.tp_runners) == before_runners
     assert len(state.tp_channels) == 0
+
+
+def test_paged_tp_inference_engine_chunked_prefill_paged_rotary_and_fp8_cpp_protocol(multi_gpu_bridge):
+    _, state, _, tp_mod, paged_mod = multi_gpu_bridge
+    hidden = 16
+    inter = 32
+    raw_layers = [
+        tp_mod.TensorParallelLayerWeights(
+            input_norm_weight=torch.ones(hidden, dtype=torch.bfloat16),
+            q_proj_weight=torch.ones(hidden, hidden, dtype=torch.bfloat16),
+            k_proj_weight=torch.ones(hidden, hidden, dtype=torch.bfloat16),
+            v_proj_weight=torch.ones(hidden, hidden, dtype=torch.bfloat16),
+            o_proj_weight=torch.ones(hidden, hidden, dtype=torch.bfloat16),
+            post_attention_norm_weight=torch.ones(hidden, dtype=torch.bfloat16),
+            gate_proj_weight=torch.ones(inter, hidden, dtype=torch.bfloat16),
+            up_proj_weight=torch.ones(inter, hidden, dtype=torch.bfloat16),
+            down_proj_weight=torch.ones(hidden, inter, dtype=torch.bfloat16),
+        )
+        for _ in range(2)
+    ]
+    fp8_layers = [tp_mod.quantize_tp_layer_weights_fp8(ly, block_size=(8, 8)) for ly in raw_layers]
+    final_norm = torch.ones(hidden, dtype=torch.bfloat16)
+    lm_head = torch.ones(24, hidden, dtype=torch.bfloat16)
+
+    state.graphs.clear()
+    with paged_mod.PagedTpInferenceEngine(
+        fp8_layers,
+        num_heads=2,
+        num_kv_heads=2,
+        head_dim=8,
+        batch_buckets=(1, 2),
+        prefill_chunk_buckets=(4, 8),
+        num_pages=32,
+        page_size=4,
+        max_seq_len=64,
+        rope_base=10000.0,
+        final_norm_weight=final_norm,
+        lm_head_weight=lm_head,
+        devices=[0, 1],
+    ) as engine:
+        info = engine.info
+        assert info["use_paged_rotary"] is True
+        assert info["prefill_chunk_buckets"] == (4, 8)
+        assert set(info["quantized_projections"]) == {
+            "q_w",
+            "k_w",
+            "v_w",
+            "o_w",
+            "gate_w",
+            "up_w",
+            "down_w",
+        }
+        all_ops = {op for g in state.graphs.values() for op, _, _, _ in g["nodes"]}
+        # C++ StaticGraphBridge validated block_scaled_cast (218), paged_kv_write (223),
+        # paged_decode_attention (224), AND paged_rotary (225) across ruda:0 and ruda:1!
+        assert {218, 223, 224, 225}.issubset(all_ops)
+
+        # Chunked prefill of length 11 (8-chunk + 3-token remainder in 4-chunk) + length 5 (4-chunk + 1-token in 4-chunk)
+        p1 = engine.prefill(torch.zeros((11, hidden), dtype=torch.bfloat16), seq_id=100)
+        p2 = engine.prefill(torch.zeros((5, hidden), dtype=torch.bfloat16), seq_id=200, return_all_tokens=True)
+        assert p1.shape == (1, 24)
+        assert p2.shape == (5, 24)
+        assert engine.kv_pool.sequence_length(100) == 11
+        assert engine.kv_pool.sequence_length(200) == 5
+
+        # Seamless transition into batched heterogeneous-length TP decode!
+        dec = engine.step(torch.zeros((2, 1, hidden), dtype=torch.bfloat16), [100, 200])
+        assert dec.shape == (2, 1, 24)
+        assert engine.kv_pool.sequence_length(100) == 12
+        assert engine.kv_pool.sequence_length(200) == 6
+

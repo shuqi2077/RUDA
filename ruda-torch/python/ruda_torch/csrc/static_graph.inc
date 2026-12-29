@@ -124,6 +124,19 @@ class StaticGraphBridge {
         const auto& kv_desc=tensors_[b];
         TORCH_CHECK(kv_desc.scalar_type()==at::kLong && kv_desc.dim()==1 && kv_desc.numel()==16,
           "paged_decode_attention requires a 16-word int64 KV pool descriptor tensor");
+      } else if(op==225) {
+        TORCH_CHECK(b<out && dtype_code(x.scalar_type())<=2 && x.dim()==4 && x.numel()>0
+          && x.size(3)>=2 && x.size(3)<=256 && x.size(3)%2==0
+          && std::isfinite(scalars[i]) && scalars[i]>=0.0f && scalars[i]<8192.0f
+          && std::floor(scalars[i])==scalars[i],"invalid paged_rotary graph operands");
+        const auto& cos_sin=tensors_[b];
+        const size_t desc_idx=size_t(scalars[i]);
+        TORCH_CHECK(cos_sin.scalar_type()==x.scalar_type() && cos_sin.dim()==2
+          && cos_sin.size(0)>=1 && cos_sin.size(1)==x.size(3)*2 && desc_idx<out,
+          "paged_rotary cos_sin table or kv_desc mismatch");
+        const auto& kv_desc=tensors_[desc_idx];
+        TORCH_CHECK(kv_desc.scalar_type()==at::kLong && kv_desc.dim()==1 && kv_desc.numel()==16,
+          "paged_rotary requires a 16-word int64 KV pool descriptor tensor");
       } else if(op>=219 && op<=222) {
         TORCH_CHECK(b<out && dtype_code(x.scalar_type())<=2 && x.numel()>0
           && std::isfinite(scalars[i]) && scalars[i]>=0 && std::floor(scalars[i])==scalars[i],
@@ -509,7 +522,7 @@ class StaticGraphBridge {
       if(n.op!=161 && n.op!=172 && n.b!=std::numeric_limits<uint32_t>::max()) {
         last[n.b]=std::max(last[n.b],out);consumed[n.b]=true;
       }
-      if(n.op==147 || n.op==201 || n.op==202 || n.op==223) {
+      if(n.op==147 || n.op==201 || n.op==202 || n.op==223 || n.op==225) {
         const size_t third=size_t(n.scalar);last[third]=std::max(last[third],out);consumed[third]=true;
       } else if(n.op==220 || n.op==222) {
         const uint32_t code=uint32_t(n.scalar);

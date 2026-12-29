@@ -83,6 +83,10 @@ required-features = ["nvidia"]
 name = "qwen35_generate"
 required-features = ["nvidia"]
 
+[[example]]
+name = "qwen4_gguf"
+required-features = ["nvidia"]
+
 [dev-dependencies]
 ruda-tensor-host = { path = "../ruda-tensor/host", default-features = false, features = ["std"] }
 

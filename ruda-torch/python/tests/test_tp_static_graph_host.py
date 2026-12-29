@@ -18,6 +18,8 @@ package._graph_tp_available = True
 package._graph_tp_twoshot_available = True
 package._graph_scale_available = True
 package._graph_paged_kv_available = True
+package._graph_paged_rotary_available = True
+package._graph_fp8_available = True
 sys.modules[NAME] = package
 
 graph_spec = importlib.import_module(NAME + "._graph_spec")
@@ -157,6 +159,19 @@ def _simulate_multi_rank_plan(
                 out.copy_(torch.softmax(a.float(), dim=int(scalar)).to(target_dtype))
             elif op == 112:
                 out.copy_(a.reshape(spec.shape))
+            elif op == 114:
+                out.copy_(a.to(target_dtype))
+            elif op == 218:
+                scales = ts[b_idx]
+                br = int(scalar)
+                rows, cols = a.shape
+                bc = cols // (scales.numel() // (rows // br))
+                s2d = scales.reshape(rows // br, cols // bc)
+                deq = (
+                    a.float().reshape(rows // br, br, cols // bc, bc)
+                    * s2d.unsqueeze(1).unsqueeze(3)
+                ).reshape(rows, cols)
+                out.copy_(deq)
             elif op == 113:
                 code = int(scalar)
                 axes = tuple((code >> (3 * d)) & 7 for d in range(a.ndim))
@@ -216,6 +231,7 @@ def _simulate_multi_rank_plan(
                 v_pool = kv_pool.v_pages[r][layer_idx]
                 bt = kv_pool.block_tables[r]
                 sl = kv_pool.seq_lens[r]
+                ql = kv_pool.query_lens[r]
                 page_sz = kv_pool.page_size
                 b_cnt, h_cnt, s_cnt, _ = a.shape
                 out.zero_()
@@ -223,8 +239,10 @@ def _simulate_multi_rank_plan(
                     tot = int(sl[bi].item())
                     if tot <= 0:
                         continue
-                    for si in range(s_cnt):
-                        pos = (tot - s_cnt) + si
+                    q_raw = int(ql[bi].item())
+                    active_s = s_cnt if q_raw == -1 else q_raw
+                    for si in range(active_s):
+                        pos = (tot - active_s) + si
                         phys = int(bt[bi, pos // page_sz].item())
                         off = pos % page_sz
                         k_pool[phys, off].copy_(a[bi, :, si, :])
@@ -237,16 +255,18 @@ def _simulate_multi_rank_plan(
                 v_pool = kv_pool.v_pages[r][layer_idx]
                 bt = kv_pool.block_tables[r]
                 sl = kv_pool.seq_lens[r]
+                ql = kv_pool.query_lens[r]
                 page_sz = kv_pool.page_size
                 b_cnt, qh_cnt, s_cnt, hd = a.shape
                 kvh_cnt = kv_pool.local_kv_heads
                 gqa_group = qh_cnt // kvh_cnt
                 for bi in range(b_cnt):
                     tot = int(sl[bi].item())
-                    if tot <= 0:
+                    q_raw = int(ql[bi].item())
+                    active_s = s_cnt if q_raw == -1 else q_raw
+                    if tot <= 0 or active_s == 0:
                         out[bi].zero_()
                         continue
-                    # Gather sequence KV tokens [tot, kvh_cnt, hd] from physical pages.
                     k_seq = torch.empty((tot, kvh_cnt, hd), dtype=a.dtype)
                     v_seq = torch.empty((tot, kvh_cnt, hd), dtype=a.dtype)
                     for pos in range(tot):
@@ -254,16 +274,52 @@ def _simulate_multi_rank_plan(
                         off = pos % page_sz
                         k_seq[pos].copy_(k_pool[phys, off])
                         v_seq[pos].copy_(v_pool[phys, off])
+                    out[bi].zero_()
                     for qh in range(qh_cnt):
                         kvh = qh // gqa_group
-                        for si in range(s_cnt):
-                            causal_len = (tot - s_cnt) + si + 1
-                            q_vec = a[bi, qh, si].float()  # [hd]
-                            k_mat = k_seq[:causal_len, kvh].float()  # [causal_len, hd]
-                            v_mat = v_seq[:causal_len, kvh].float()  # [causal_len, hd]
+                        for si in range(active_s):
+                            causal_len = (tot - active_s) + si + 1
+                            q_vec = a[bi, qh, si].float()
+                            k_mat = k_seq[:causal_len, kvh].float()
+                            v_mat = v_seq[:causal_len, kvh].float()
                             scores = (k_mat @ q_vec) * float(scalar)
                             probs = torch.softmax(scores, dim=0)
                             out[bi, qh, si].copy_((probs @ v_mat).to(target_dtype))
+            elif op == 225:
+                assert kv_pool is not None
+                cos_sin = ts[b_idx]
+                desc = ts[int(scalar)]
+                _ = kv_lookup[(r, int(desc[1].item()))]
+                sl = kv_pool.seq_lens[r]
+                ql = kv_pool.query_lens[r]
+                b_cnt, h_cnt, s_cnt, hd = a.shape
+                half = hd // 2
+                out.zero_()
+                for bi in range(b_cnt):
+                    tot = int(sl[bi].item())
+                    q_raw = int(ql[bi].item())
+                    active_s = s_cnt if q_raw == -1 else q_raw
+                    if tot <= 0 or active_s == 0:
+                        continue
+                    for si in range(active_s):
+                        pos = (tot - active_s) + si
+                        cos_row = cos_sin[pos, :hd]
+                        sin_row = cos_sin[pos, hd : 2 * hd]
+                        x_vec = a[bi, :, si, :]
+                        x1, x2 = x_vec[:, :half], x_vec[:, half:]
+                        p1 = (x1.float() * cos_row[:half].float()).to(target_dtype)
+                        p2 = ((-x2.float()) * sin_row[:half].float()).to(target_dtype)
+                        p3 = (x2.float() * cos_row[half:].float()).to(target_dtype)
+                        p4 = (x1.float() * sin_row[half:].float()).to(target_dtype)
+                        out[bi, :, si, :].copy_(
+                            torch.cat(
+                                (
+                                    (p1.float() + p2.float()).to(target_dtype),
+                                    (p3.float() + p4.float()).to(target_dtype),
+                                ),
+                                dim=-1,
+                            )
+                        )
             else:
                 raise AssertionError(f"unhandled simulator op code {op}")
 
@@ -661,3 +717,288 @@ def test_paged_kv_multistep_dynamic_batch_and_twoshot_tp_parity(world_size):
     # Step 2: 3 active sequences inside the SAME bucket=4 without rebuilding plan, growing 5->6, 8->9, 2->3!
     _step_and_verify([101, 202, 303])
     pool.close()
+
+
+def test_commuted_rotary_fuses_all_operand_orders():
+    inputs = {
+        "x": TensorSpec((2, 4, 8), "bfloat16"),
+        "cos": TensorSpec((1, 1, 8), "bfloat16"),
+        "sin": TensorSpec((1, 1, 8), "bfloat16"),
+    }
+    # Commuted add AND commuted mul: `sin * cat(-x_hi, x_lo) + cos * x` -> `rotary_add` (201)
+    nodes = [
+        GraphOp("slice_copy", "lo", "x", scalar=2, shape=(2, 4, 4)),
+        GraphOp("slice_copy", "hi", "x", scalar=2 + (4 << 3), shape=(2, 4, 4)),
+        GraphOp("neg", "nhi", "hi"),
+        GraphOp("cat", "rot", "nhi", "lo", scalar=2),
+        GraphOp("mul_broadcast", "t_rot", "sin", "rot"),
+        GraphOp("mul_broadcast", "t_dir", "cos", "x"),
+        GraphOp("add", "out", "t_rot", "t_dir", scalar=1.0),
+    ]
+    plan = graph_opt.prepare_plan(
+        inputs,
+        nodes,
+        outputs=("out",),
+        optimize=True,
+        reuse_workspace=True,
+        layout_api=1,
+        rotary_api=1,
+    )
+    assert [n.kind for n in plan.nodes] == ["rotary_add"]
+    assert plan.nodes[0].left == "x"
+    assert plan.nodes[0].right == "cos"
+    assert plan.nodes[0].third == "sin"
+
+
+@pytest.mark.parametrize("world_size", [1, 2])
+@pytest.mark.parametrize("use_fp8", [False, True])
+def test_paged_tp_chunked_prefill_to_heterogeneous_decode_closed_loop(world_size, use_fp8):
+    torch.manual_seed(31415)
+    dtype = torch.float32
+    num_heads = 4
+    num_kv_heads = 2
+    head_dim = 8
+    hidden = num_heads * head_dim
+    inter = 64
+    vocab = 32
+    num_layers = 2
+    page_size = 3
+    max_seq = 32
+    prefill_chunk = 4  # Prompts of lengths 7 (4 + 3 remainder!) and 5 (4 + 1 remainder!)
+    decode_bucket = 2
+
+    raw_layers = [
+        tp_mod.TensorParallelLayerWeights(
+            input_norm_weight=torch.randn(hidden, dtype=dtype) * 0.2 + 1.0,
+            q_proj_weight=torch.randn(hidden, hidden, dtype=dtype) * 0.15,
+            k_proj_weight=torch.randn(num_kv_heads * head_dim, hidden, dtype=dtype) * 0.15,
+            v_proj_weight=torch.randn(num_kv_heads * head_dim, hidden, dtype=dtype) * 0.15,
+            o_proj_weight=torch.randn(hidden, hidden, dtype=dtype) * 0.15,
+            post_attention_norm_weight=torch.randn(hidden, dtype=dtype) * 0.2 + 1.0,
+            gate_proj_weight=torch.randn(inter, hidden, dtype=dtype) * 0.15,
+            up_proj_weight=torch.randn(inter, hidden, dtype=dtype) * 0.15,
+            down_proj_weight=torch.randn(hidden, inter, dtype=dtype) * 0.15,
+        )
+        for _ in range(num_layers)
+    ]
+    layers = [
+        tp_mod.quantize_tp_layer_weights_fp8(ly, block_size=(8, 8)) if use_fp8 else ly
+        for ly in raw_layers
+    ]
+    # Build exact dequantized reference layers when testing FP8 so parity verifies the TP graph math!
+    ref_layers = []
+    for ly in layers:
+        if not use_fp8:
+            ref_layers.append(ly)
+        else:
+            def _deq(w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+                br = w.shape[0] // s.shape[0]
+                bc = w.shape[1] // s.shape[1]
+                return (
+                    w.float().reshape(s.shape[0], br, s.shape[1], bc)
+                    * s.unsqueeze(1).unsqueeze(3)
+                ).reshape(w.shape)
+
+            ref_layers.append(
+                tp_mod.TensorParallelLayerWeights(
+                    input_norm_weight=ly.input_norm_weight,
+                    q_proj_weight=_deq(ly.q_proj_weight, ly.q_proj_scale),
+                    k_proj_weight=_deq(ly.k_proj_weight, ly.k_proj_scale),
+                    v_proj_weight=_deq(ly.v_proj_weight, ly.v_proj_scale),
+                    o_proj_weight=_deq(ly.o_proj_weight, ly.o_proj_scale),
+                    post_attention_norm_weight=ly.post_attention_norm_weight,
+                    gate_proj_weight=_deq(ly.gate_proj_weight, ly.gate_proj_scale),
+                    up_proj_weight=_deq(ly.up_proj_weight, ly.up_proj_scale),
+                    down_proj_weight=_deq(ly.down_proj_weight, ly.down_proj_scale),
+                )
+            )
+
+    final_norm = torch.randn(hidden, dtype=dtype) * 0.2 + 1.0
+    lm_head = torch.randn(vocab, hidden, dtype=dtype) * 0.15
+    cos_sin = paged_mod.build_rope_cos_sin_cache(max_seq, head_dim, base=10000.0, dtype=dtype)
+
+    pool = paged_mod.PagedKvPool(
+        num_layers=num_layers,
+        num_pages=24,
+        page_size=page_size,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        max_batch_size=decode_bucket,
+        max_seq_len=max_seq,
+        devices=["cpu"] * world_size,
+        dtype=dtype,
+    )
+
+    local_q = num_heads // world_size
+    local_kv = (num_kv_heads // world_size) if num_kv_heads >= world_size else 1
+
+    rank_weights: list[dict[str, torch.Tensor]] = []
+    q_blocks: dict[str, int] = {}
+    for r in range(world_size):
+        w_map: dict[str, torch.Tensor] = {
+            "cos_sin": cos_sin,
+            "comm": torch.zeros(24, dtype=torch.int64),
+            "final_norm": final_norm,
+            "lm_head": lm_head,
+        }
+        for l_idx, ly in enumerate(layers):
+            p = f"l{l_idx}"
+            sharded = tp_mod.shard_tp_layer_weights(
+                ly,
+                rank=r,
+                world_size=world_size,
+                num_heads=num_heads,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+            )
+            if r == 0 and l_idx == 0:
+                q_blocks = paged_mod._detect_quantized_block_rows(sharded)
+            for k, v in sharded.items():
+                w_map[f"{p}_{k}"] = v
+            w_map[f"{p}_kv_desc"] = pool.kv_descriptor(r, l_idx)
+        rank_weights.append(w_map)
+
+    if use_fp8:
+        assert set(q_blocks) == {"q_w", "k_w", "v_w", "o_w", "gate_w", "up_w", "down_w"}
+
+    def _build_plan(b_sz: int, s_sz: int):
+        nodes, out_name = paged_mod.build_paged_tp_decode_graph_ops(
+            num_layers=num_layers,
+            batch_size=b_sz,
+            seq_len=s_sz,
+            hidden_size=hidden,
+            local_q_heads=local_q,
+            local_kv_heads=local_kv,
+            head_dim=head_dim,
+            use_paged_rotary=True,
+            quantized_block_rows=q_blocks,
+            compute_dtype="float32",
+        )
+        bindings = [
+            {**rank_weights[r], "hidden": torch.zeros((b_sz * s_sz, hidden), dtype=dtype)}
+            for r in range(world_size)
+        ]
+        specs = {
+            k: TensorSpec(tuple(v.shape), str(v.dtype).removeprefix("torch."))
+            for k, v in bindings[0].items()
+        }
+        plan = graph_opt.prepare_plan(
+            specs,
+            nodes,
+            outputs=(out_name,),
+            optimize=True,
+            reuse_workspace=True,
+            layout_api=1,
+            matmul_layout_api=6,
+            rotary_api=1,
+            scale_api=1,
+        )
+        assert 225 in plan.layout.words[::3]  # paged_rotary active!
+        if use_fp8:
+            assert 218 in plan.layout.words[::3]  # block_scaled_cast active!
+        return plan, bindings, out_name
+
+    prefill_plan, prefill_bindings, prefill_out = _build_plan(1, prefill_chunk)
+    decode_plan, decode_bindings, decode_out = _build_plan(decode_bucket, 1)
+
+    # 1. Chunked prefill for two prompts of non-multiple lengths (7 = 4+3 and 5 = 4+1)!
+    prompts = {11: torch.randn(7, hidden, dtype=dtype), 22: torch.randn(5, hidden, dtype=dtype)}
+    prefill_last_logits: dict[int, torch.Tensor] = {}
+    for sid, prompt in prompts.items():
+        pool.allocate_sequence(sid, 0)
+        plen = prompt.shape[0]
+        off = 0
+        chunks = []
+        while off < plen:
+            step = min(prefill_chunk, plen - off)
+            pool.append_tokens(sid, step)
+            pool.stage_batch_metadata([sid], bucket_batch_size=1, query_lens=[step])
+            pad = torch.zeros((prefill_chunk, hidden), dtype=dtype)
+            pad[:step].copy_(prompt[off : off + step])
+            for r in range(world_size):
+                prefill_bindings[r]["hidden"].copy_(pad)
+            outs = _simulate_multi_rank_plan(prefill_plan, prefill_bindings, kv_pool=pool)
+            chunks.append(outs[0][prefill_out][:step])
+            off += step
+        full_out = torch.cat(chunks, dim=0)
+        prefill_last_logits[sid] = full_out[-1:]
+
+        # Compare entire prefill trajectory against token-by-token dense reference!
+        ref_k = [torch.zeros((1, num_kv_heads, 0, head_dim), dtype=dtype) for _ in range(num_layers)]
+        ref_v = [torch.zeros((1, num_kv_heads, 0, head_dim), dtype=dtype) for _ in range(num_layers)]
+        for pos in range(plen):
+            c_pos = cos_sin[pos, :head_dim].reshape(1, 1, 1, head_dim)
+            s_pos = cos_sin[pos, head_dim:].reshape(1, 1, 1, head_dim)
+            ref_tok = tp_mod.reference_tp_decode_forward(
+                prompt[pos : pos + 1].unsqueeze(0),
+                ref_layers,
+                cos=c_pos,
+                sin=s_pos,
+                attn_mask=torch.zeros((1, 1, pos + 1), dtype=dtype),
+                k_caches=ref_k,
+                v_caches=ref_v,
+                final_norm_weight=final_norm,
+                lm_head_weight=lm_head,
+                num_heads=num_heads,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                world_size=1,
+            )
+            # Pull updated KV token from pool to advance reference KV history
+            phys = pool.sequence_blocks(sid)[pos // page_size]
+            poff = pos % page_size
+            for l_idx in range(num_layers):
+                parts_k = [pool.k_pages[r][l_idx][phys, poff] for r in range(world_size)] if num_kv_heads >= world_size else [pool.k_pages[0][l_idx][phys, poff], pool.k_pages[1][l_idx][phys, poff]]
+                parts_v = [pool.v_pages[r][l_idx][phys, poff] for r in range(world_size)] if num_kv_heads >= world_size else [pool.v_pages[0][l_idx][phys, poff], pool.v_pages[1][l_idx][phys, poff]]
+                ref_k[l_idx] = torch.cat((ref_k[l_idx], torch.cat(parts_k, dim=0).unsqueeze(0).unsqueeze(2)), dim=2)
+                ref_v[l_idx] = torch.cat((ref_v[l_idx], torch.cat(parts_v, dim=0).unsqueeze(0).unsqueeze(2)), dim=2)
+            torch.testing.assert_close(full_out[pos : pos + 1], ref_tok.squeeze(0), rtol=1e-4, atol=1e-4)
+
+    # 2. Immediate heterogeneous-position batched decode step (`sid=11` at pos 7, `sid=22` at pos 5)!
+    decode_x = torch.randn(2, 1, hidden, dtype=dtype)
+    pool.append_tokens(11, 1)
+    pool.append_tokens(22, 1)
+    pool.stage_batch_metadata([11, 22], bucket_batch_size=decode_bucket)
+    for r in range(world_size):
+        decode_bindings[r]["hidden"].copy_(decode_x.reshape(2, hidden))
+    dec_outs = _simulate_multi_rank_plan(decode_plan, decode_bindings, kv_pool=pool)
+
+    for row, (sid, pos) in enumerate(((11, 7), (22, 5))):
+        # Gather full historical KV (0..pos) from pool for exact single-seq reference
+        ref_k_hist = []
+        ref_v_hist = []
+        for l_idx in range(num_layers):
+            ks_t = []
+            vs_t = []
+            for p_i in range(pos):
+                phys = pool.sequence_blocks(sid)[p_i // page_size]
+                poff = p_i % page_size
+                pk = [pool.k_pages[r][l_idx][phys, poff] for r in range(world_size)]
+                pv = [pool.v_pages[r][l_idx][phys, poff] for r in range(world_size)]
+                ks_t.append(torch.cat(pk, dim=0))
+                vs_t.append(torch.cat(pv, dim=0))
+            ref_k_hist.append(torch.stack(ks_t, dim=1).unsqueeze(0))
+            ref_v_hist.append(torch.stack(vs_t, dim=1).unsqueeze(0))
+        c_pos = cos_sin[pos, :head_dim].reshape(1, 1, 1, head_dim)
+        s_pos = cos_sin[pos, head_dim:].reshape(1, 1, 1, head_dim)
+        ref_dec = tp_mod.reference_tp_decode_forward(
+            decode_x[row : row + 1],
+            ref_layers,
+            cos=c_pos,
+            sin=s_pos,
+            attn_mask=torch.zeros((1, 1, pos + 1), dtype=dtype),
+            k_caches=ref_k_hist,
+            v_caches=ref_v_hist,
+            final_norm_weight=final_norm,
+            lm_head_weight=lm_head,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            world_size=1,
+        )
+        for r in range(world_size):
+            got = dec_outs[r][decode_out].reshape(decode_bucket, 1, vocab)[row : row + 1]
+            torch.testing.assert_close(got, ref_dec, rtol=1e-4, atol=1e-4)
+
+    pool.close()
+

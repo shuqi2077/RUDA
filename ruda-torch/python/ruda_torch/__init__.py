@@ -477,10 +477,13 @@ if _graph_available and hasattr(_native,'ruda_torch_graph_scale_api_version'):
     _graph_scale_available = (_native.ruda_torch_graph_scale_api_version() == 1
                               and getattr(_C,'graph_scale_api_version',0) == 1)
 _graph_paged_kv_available = False
+_graph_paged_rotary_available = False
 if _graph_available and hasattr(_native,'ruda_torch_graph_paged_kv_api_version'):
     _native.ruda_torch_graph_paged_kv_api_version.restype = ctypes.c_uint32
-    _graph_paged_kv_available = (_native.ruda_torch_graph_paged_kv_api_version() == 1
-                                 and getattr(_C,'graph_paged_kv_api_version',0) == 1)
+    _paged_kv_ver = _native.ruda_torch_graph_paged_kv_api_version()
+    _c_paged_kv_ver = getattr(_C,'graph_paged_kv_api_version',0)
+    _graph_paged_kv_available = (_paged_kv_ver >= 1 and _c_paged_kv_ver >= 1)
+    _graph_paged_rotary_available = (_paged_kv_ver >= 2 and _c_paged_kv_ver >= 2)
 _tp_graph_runner_available = False
 if (_graph_tp_available and hasattr(_native,'ruda_torch_tp_graph_api_version')
         and hasattr(_C,'initialize_tp_graph')):
@@ -497,12 +500,15 @@ from .tp_static_graph import (
     MultiDeviceStaticGraph,
     TensorParallelLayerWeights,
     TensorParallelDecodeGraph,
+    quantize_tp_layer_weights_fp8,
 )
 from .paged_tp_engine import (
     PagedKvPool,
     PendingPagedDecodeStep,
     BucketingPagedTpDecodeEngine,
+    PagedTpInferenceEngine,
     build_paged_tp_decode_graph_ops,
+    build_rope_cos_sin_cache,
 )
 _graph_index_available = False
 if _graph_available and hasattr(_native,'ruda_torch_graph_index_api_version'):

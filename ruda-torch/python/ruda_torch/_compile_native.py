@@ -25,7 +25,8 @@ class NativeCoverageError(RuntimeError):
 # Exact overloads only; no mutations, RNG, alias-changing views or implicit casts.
 _TARGETS = {getattr(torch.ops.aten, name).default: name for name in UNARY_CODES
             if name not in ('copy',)}
-_TARGETS.update({torch.ops.aten.clone.default: 'copy', torch.ops.aten.add.Tensor: 'add',
+_TARGETS.update({torch.ops.aten.clone.default: 'copy', torch.ops.aten.square.default: 'square',
+    torch.ops.aten.add.Tensor: 'add',
     torch.ops.aten.sub.Tensor: 'sub', torch.ops.aten.mul.Tensor: 'mul',
     torch.ops.aten.div.Tensor: 'div', torch.ops.aten.mm.default: 'mm',
     torch.ops.aten.bmm.default: 'bmm', torch.ops.aten.silu_backward.default: 'silu_backward',
@@ -528,6 +529,9 @@ def _lower(node):
     if kind == 'copy':
         if len(args) != 1 or set(kwargs) - {'memory_format'}: return None
         if kwargs.get('memory_format') not in (None, torch.preserve_format, torch.contiguous_format): return None
+    elif kind == 'square':
+        if len(args) != 1 or kwargs: return None
+        return GraphOp('mul', node.name, left, left)
     elif len(args) != 1 or kwargs:
         return None
     return GraphOp(kind, node.name, left)
@@ -729,7 +733,9 @@ def partition(gm, state, phase, options):
         gm=fuse_normalizations(gm)
     if options.native!='off' and _layout_capable():
         from ._compile_normalization import expand_normalizations
+        from ._compile_linear import expand_linear_ops
         gm=expand_normalizations(gm)
+        gm=expand_linear_ops(gm)
     if options.native!='off' and getattr(sys.modules.get(__package__),'_graph_activation_available',False):
         from ._compile_pointwise import expand_clamps
         gm=expand_clamps(gm)

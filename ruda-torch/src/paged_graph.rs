@@ -16,6 +16,7 @@
 //! - `[10]`: `max_batch`
 //! - `[11]`: `error_counter` (incremented on invalid descriptor/bounds)
 //! - `[12]`: `dtype_code` (`0 = f32`, `1 = f16`, `2 = bf16`)
+//! - `[13]`: `query_lens_ptr` (`0` = all `S` slots active; `!= 0` = `[max_batch]` of `i32` valid token count `0..=S` per row)
 
 use super::*;
 use super::graph_contract::NodeSpec;
@@ -50,6 +51,26 @@ fn pack_u32_pair<F: Float>(a: F, b: F, #[comptime] code: u32) -> u32 {
     let lo = u32::cast_from(super::floating::bits::<F>(a, code)) & 0xFFFFu32;
     let hi = u32::cast_from(super::floating::bits::<F>(b, code)) & 0xFFFFu32;
     lo | (hi << 16u32)
+}
+
+#[ruda]
+fn resolve_active_seq_len(ql_ptr: u64, b_idx: usize, s_cnt: usize) -> (usize, bool) {
+    let mut active = s_cnt;
+    let mut ok = true;
+    if ql_ptr != 0u64 {
+        let q_i32 = ValuePtr::<i32, GlobalSpace>::from_native(ql_ptr)
+            .offset(b_idx)
+            .load();
+        if q_i32 == -1i32 {
+            active = s_cnt;
+        } else if q_i32 < -1i32 || (q_i32 as usize) > s_cnt {
+            active = 0usize;
+            ok = false;
+        } else {
+            active = q_i32 as usize;
+        }
+    }
+    (active, ok)
 }
 
 #[ruda(launch)]
@@ -118,14 +139,15 @@ pub fn paged_kv_write_kernel<F: Float + RudaElement>(
         let total_len_i32 = ValuePtr::<i32, GlobalSpace>::from_native(sl_ptr)
             .offset(b_idx)
             .load();
+        let (active_s, ql_ok) = resolve_active_seq_len(kv_desc[13], b_idx, s_cnt);
         if total_len_i32 > 0i32 {
             let total_len = total_len_i32 as usize;
-            if total_len < s_cnt {
+            if !ql_ok || total_len < active_s {
                 if lane == 0usize {
                     kv_desc[11] = kv_desc[11] + 1u64;
                 }
-            } else {
-                let token_pos = (total_len - s_cnt) + s_idx;
+            } else if s_idx < active_s {
+                let token_pos = (total_len - active_s) + s_idx;
                 let logical_blk = token_pos / page_size;
                 let page_off = token_pos % page_size;
                 if logical_blk >= max_blocks {
@@ -313,8 +335,12 @@ pub fn paged_decode_split_kv_kernel<F: Float + RudaElement, O: Float + RudaEleme
         let total_len_i32 = ValuePtr::<i32, GlobalSpace>::from_native(sl_ptr)
             .offset(b_idx)
             .load();
+        let (active_s, ql_ok) = resolve_active_seq_len(kv_desc[13], b_idx, s_cnt);
 
-        if total_len_i32 <= 0i32 {
+        if total_len_i32 <= 0i32 || !ql_ok || active_s == 0usize || s_idx >= active_s {
+            if total_len_i32 > 0i32 && !ql_ok && split == 0usize && lane == 0usize {
+                kv_desc[11] = kv_desc[11] + 1u64;
+            }
             if comptime!(splits == 1usize) {
                 #[unroll]
                 for j in 0usize..elems_per_lane {
@@ -329,7 +355,7 @@ pub fn paged_decode_split_kv_kernel<F: Float + RudaElement, O: Float + RudaEleme
                     out[part_base + hd + 1usize] = O::cast_from(0.0f32);
                 }
             }
-        } else if (total_len_i32 as usize) < s_cnt {
+        } else if (total_len_i32 as usize) < active_s {
             if split == 0usize && lane == 0usize {
                 kv_desc[11] = kv_desc[11] + 1u64;
             }
@@ -349,7 +375,7 @@ pub fn paged_decode_split_kv_kernel<F: Float + RudaElement, O: Float + RudaEleme
             }
         } else {
             let total_len = total_len_i32 as usize;
-            let causal_len = (total_len - s_cnt) + s_idx + 1usize;
+            let causal_len = (total_len - active_s) + s_idx + 1usize;
             let base = causal_len / splits;
             let extra = causal_len % splits;
             let begin = split * base + usize::min(split, extra);
@@ -887,6 +913,179 @@ pub(super) fn prepare_write_node(
         1 => prep_write!(f16, 1u32),
         2 => prep_write!(bf16, 2u32),
         _ => panic!("paged_kv_write supports FP32, FP16 and BF16"),
+    }
+}
+
+/// Position-aware in-graph Rotary Embedding (`op 225`) reading per-sequence
+/// `seq_lens` (and optional `query_lens`) directly from `kv_desc` on GPU.
+#[ruda(launch)]
+pub fn paged_rotary_kernel<F: Float + RudaElement>(
+    x: &Array<F>,
+    cos_sin: &Array<F>,
+    kv_desc: &mut Array<u64>,
+    out: &mut Array<F>,
+    batch: u32,
+    heads: u32,
+    seq_len: u32,
+    max_pos: u32,
+    #[comptime] hd: usize,
+    #[comptime] expected_dtype: u32,
+) {
+    let bid = RUDA_POS_X as usize;
+    let lane = UNIT_POS as usize;
+
+    let magic = kv_desc[0];
+    let sl_ptr = kv_desc[4];
+    let pool_hd = kv_desc[9] as usize;
+    let max_batch = kv_desc[10] as usize;
+    let pool_dtype = kv_desc[12] as u32;
+
+    let b_cnt = batch as usize;
+    let h_cnt = heads as usize;
+    let s_cnt = seq_len as usize;
+    let max_p = max_pos as usize;
+
+    let valid = magic == 0x5255_4441_504B_5631u64
+        && sl_ptr != 0u64
+        && pool_hd == hd
+        && hd >= 2usize
+        && hd <= 256usize
+        && (hd % 2usize) == 0usize
+        && b_cnt <= max_batch
+        && max_p > 0usize
+        && pool_dtype == expected_dtype;
+
+    if !valid {
+        if bid == 0usize && lane == 0usize {
+            kv_desc[11] = kv_desc[11] + 1u64;
+        }
+        if bid < b_cnt * h_cnt * s_cnt {
+            let base = bid * hd;
+            let mut d = lane;
+            while d < hd {
+                out[base + d] = F::cast_from(0.0f32);
+                d += 32usize;
+            }
+        }
+    } else if bid < b_cnt * h_cnt * s_cnt {
+        let s_idx = bid % s_cnt;
+        let tmp = bid / s_cnt;
+        let h_idx = tmp % h_cnt;
+        let b_idx = tmp / h_cnt;
+        let base = (((b_idx * h_cnt) + h_idx) * s_cnt + s_idx) * hd;
+
+        let total_len_i32 = ValuePtr::<i32, GlobalSpace>::from_native(sl_ptr)
+            .offset(b_idx)
+            .load();
+        let (active_s, ql_ok) = resolve_active_seq_len(kv_desc[13], b_idx, s_cnt);
+
+        if total_len_i32 <= 0i32 || !ql_ok || active_s == 0usize || s_idx >= active_s {
+            if total_len_i32 > 0i32 && !ql_ok && h_idx == 0usize && lane == 0usize {
+                kv_desc[11] = kv_desc[11] + 1u64;
+            }
+            let mut d = lane;
+            while d < hd {
+                out[base + d] = F::cast_from(0.0f32);
+                d += 32usize;
+            }
+        } else if (total_len_i32 as usize) < active_s {
+            if h_idx == 0usize && lane == 0usize {
+                kv_desc[11] = kv_desc[11] + 1u64;
+            }
+            let mut d = lane;
+            while d < hd {
+                out[base + d] = F::cast_from(0.0f32);
+                d += 32usize;
+            }
+        } else {
+            let token_pos = ((total_len_i32 as usize) - active_s) + s_idx;
+            if token_pos >= max_p {
+                if h_idx == 0usize && lane == 0usize {
+                    kv_desc[11] = kv_desc[11] + 1u64;
+                }
+                let mut d = lane;
+                while d < hd {
+                    out[base + d] = F::cast_from(0.0f32);
+                    d += 32usize;
+                }
+            } else {
+                let half = hd / 2usize;
+                let table_base = token_pos * (2usize * hd);
+                let mut d = lane;
+                while d < half {
+                    let x_lo = f32::cast_from(x[base + d]);
+                    let x_hi = f32::cast_from(x[base + half + d]);
+                    let c_lo = f32::cast_from(cos_sin[table_base + d]);
+                    let c_hi = f32::cast_from(cos_sin[table_base + half + d]);
+                    let s_lo = f32::cast_from(cos_sin[table_base + hd + d]);
+                    let s_hi = f32::cast_from(cos_sin[table_base + hd + half + d]);
+                    let a = f32::cast_from(F::cast_from(x_lo * c_lo));
+                    let b = f32::cast_from(F::cast_from((-x_hi) * s_lo));
+                    let c = f32::cast_from(F::cast_from(x_hi * c_hi));
+                    let e = f32::cast_from(F::cast_from(x_lo * s_hi));
+                    out[base + d] = F::cast_from(a + b);
+                    out[base + half + d] = F::cast_from(c + e);
+                    d += 32usize;
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn prepare_rotary_node(
+    state_client: &ComputeClient<CudaRuntime>,
+    ts: &[View],
+    n: &NodeSpec,
+    output: usize,
+) -> PreparedKernel<CudaRuntime> {
+    let x = &ts[n.a as usize];
+    let cos_sin = &ts[n.b as usize];
+    let kv_desc = &ts[n.scalar as usize];
+    let out = &ts[output];
+    assert_eq!(x.shape.len(), 4, "paged_rotary input must be 4D [B, H, S, D]");
+    assert_eq!(cos_sin.shape.len(), 2, "paged_rotary cos_sin table must be 2D [max_pos, 2*D]");
+    assert_eq!(kv_desc.dtype, 4, "paged KV descriptor must be int64");
+    assert_eq!(kv_desc.len, 16, "paged KV descriptor must have 16 words");
+
+    let batch = u32::try_from(x.shape[0]).expect("paged batch exceeds u32");
+    let heads = u32::try_from(x.shape[1]).expect("paged heads exceeds u32");
+    let seq_len = u32::try_from(x.shape[2]).expect("paged seq_len exceeds u32");
+    let hd = x.shape[3];
+    let max_pos = u32::try_from(cos_sin.shape[0]).expect("paged rotary max_pos exceeds u32");
+    let ctas = batch
+        .checked_mul(heads)
+        .and_then(|v| v.checked_mul(seq_len))
+        .expect("paged_rotary CTA grid overflow")
+        .max(1);
+    let grid = RudaCount::Static(ctas, 1, 1);
+    let block = RudaDim::new_1d(32);
+
+    macro_rules! prep_rot {
+        ($ty:ty, $code:expr) => {
+            unsafe {
+                paged_rotary_kernel::prepare::<$ty, CudaRuntime>(
+                    state_client,
+                    grid,
+                    block,
+                    x.array_arg(),
+                    cos_sin.array_arg(),
+                    kv_desc.array_arg(),
+                    out.array_arg(),
+                    batch,
+                    heads,
+                    seq_len,
+                    max_pos,
+                    hd,
+                    $code,
+                )
+            }
+        };
+    }
+    match x.dtype {
+        0 => prep_rot!(f32, 0u32),
+        1 => prep_rot!(f16, 1u32),
+        2 => prep_rot!(bf16, 2u32),
+        _ => panic!("paged_rotary supports FP32, FP16 and BF16"),
     }
 }
 

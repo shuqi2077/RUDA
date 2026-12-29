@@ -252,3 +252,84 @@ def test_ruccl_runtime_resolves_pure_ruda_without_torch_cuda(monkeypatch):
     assert ("enter_dev", 1) in events
     assert ("enter_stream", 1) in events
     assert ("dev_sync", 1) in events
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_optimize_fx_graph_fuses_algebraic_silu_and_exact_and_tanh_gelu(dtype):
+    def fn(x: torch.Tensor, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        # 1. Algebraic SiLU + SwiGLU: (gate * sigmoid(gate)) * up
+        swiglu = (gate * torch.sigmoid(gate)) * up
+        # 2. Exact erf GELU: 0.5 * x * (1 + erf(x / sqrt(2)))
+        gelu_exact = 0.5 * x * (1.0 + torch.erf(x / (2.0**0.5)))
+        # 3. Tanh-approximate GELU: 0.5 * y * (1 + tanh(sqrt(2/pi) * (y + 0.044715 * y^3)))
+        y = gelu_exact + swiglu
+        k = (2.0 / torch.pi) ** 0.5
+        gelu_tanh = (y * 0.5) * (1.0 + torch.tanh(k * (y + 0.044715 * y.pow(3))))
+        # 4. Consecutive views and involutive transpose pair
+        v = gelu_tanh.view(-1, 4).view(x.shape).transpose(0, 1).transpose(0, 1)
+        return v
+
+    torch.manual_seed(42)
+    x = torch.randn(3, 16, dtype=dtype)
+    gate = torch.randn(3, 16, dtype=dtype)
+    up = torch.randn(3, 16, dtype=dtype)
+    gm = make_fx(fn)(x, gate, up)
+    expected = gm(x, gate, up)
+    optimized = dynamo_backend.optimize_fx_graph(gm)
+
+    fn_targets = [n.target for n in optimized.graph.nodes if n.op == "call_function"]
+    assert torch.nn.functional.silu in fn_targets
+    assert fn_targets.count(torch.nn.functional.gelu) == 2
+    assert torch.ops.aten.erf.default not in fn_targets
+    assert torch.ops.aten.tanh.default not in fn_targets
+    assert torch.ops.aten.sigmoid.default not in fn_targets
+
+    actual = optimized(x, gate, up)
+    tol = 2e-2 if dtype != torch.float32 else 1e-5
+    torch.testing.assert_close(actual, expected, rtol=tol, atol=tol)
+
+
+def test_expand_linear_ops_and_square_enter_native_graph_and_fuse_transposed_mm(monkeypatch):
+    compile_linear = importlib.import_module(NAME + "._compile_linear")
+    compile_native = importlib.import_module(NAME + "._compile_native")
+    graph_opt = importlib.import_module(NAME + "._graph_opt")
+    graph_spec = importlib.import_module(NAME + "._graph_spec")
+
+    def mlp_loss(x: torch.Tensor, w1: torch.Tensor, b1: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        h = torch.nn.functional.linear(x, w1, b1)
+        return (torch.nn.functional.silu(h) - target).square()
+
+    torch.manual_seed(19)
+    x = torch.randn(4, 8)
+    w1 = torch.randn(6, 8)
+    b1 = torch.randn(6)
+    target = torch.randn(4, 6)
+
+    gm = make_fx(mlp_loss)(x, w1, b1, target)
+    expected = gm(x, w1, b1, target)
+    expanded = compile_linear.expand_linear_ops(gm, allow_cpu=True)
+    actual = expanded(x, w1, b1, target)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+    monkeypatch.setattr(package, "_graph_layout_available", True, raising=False)
+    calls = [n for n in expanded.graph.nodes if n.op == "call_function"]
+    lowered = [compile_native._lower(n) for n in calls]
+    assert all(op is not None for op in lowered), [n.target for n, op in zip(calls, lowered) if op is None]
+
+    inputs = {
+        n.name: graph_spec.TensorSpec(tuple(n.meta["val"].shape), "float32")
+        for n in expanded.graph.nodes
+        if n.op == "placeholder"
+    }
+    plan = graph_opt.prepare_plan(
+        inputs,
+        lowered,
+        outputs=(lowered[-1].output,),
+        optimize=True,
+        reuse_workspace=True,
+        layout_api=1,
+        matmul_layout_api=6,
+    )
+    # Verify t(w1) + mm(x, wt) fused into mm_rhs_transposed (op 173)!
+    assert 173 in plan.layout.words[::3]
+

@@ -172,6 +172,7 @@ jobs:
               cargo test --locked -p ruda-llm --features tensor-parallel --lib huggingface::tests::tensor_parallel_config_retains_mistral_and_qwen_window_policy
               cargo check --locked -p ruda-llm --example sampling_bench --example runtime_replicas
               cargo check --locked -p ruda-llm --features device-sampling
+              cargo check --locked -p ruda-llm --features nvidia --lib --example qwen4_gguf
           - name: Device libraries compile
             key: device-libraries
             command: cargo check --locked --lib -p rublas -p ruPRIM -p ruDNN -p ruRAND -p ruda-fft -p ruSPARSE -p ruTENSOR -p ruCCL -p ruda-llm -p ruda-optim --features ruda-optim/gradient-guard-device

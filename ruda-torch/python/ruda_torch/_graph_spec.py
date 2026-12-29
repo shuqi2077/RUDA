@@ -124,6 +124,9 @@ class GraphOp:
     @classmethod
     def paged_decode_attention(cls, output, q, kv_desc, *, scale):
         return cls('paged_decode_attention', output, q, kv_desc, scale)
+    @classmethod
+    def paged_rotary(cls, output, x, cos_sin, kv_desc):
+        return cls('paged_rotary', output, x, cos_sin, 0.0, third=kv_desc)
 
 # API 3 operators. Codes reuse the production pointwise dispatch where possible.
 UNARY_CODES = {'copy': 0, 'relu': 3, 'exp': 9, 'log': 10, 'sqrt': 11,
@@ -159,6 +162,7 @@ TP_COLLECTIVE_CODES = {
 PAGED_KV_CODES = {
     'paged_kv_write': 223,
     'paged_decode_attention': 224,
+    'paged_rotary': 225,
 }
 CODES = {**UNARY_CODES, **BINARY_CODES, **SCALAR_CODES, **MATMUL_CODES,
     **ROTARY_CODES, **PRODUCT_REDUCE_CODES, **ABS_EXTREMUM_CODES, **STRIDED_TRANSFORM_CODES,
@@ -257,7 +261,7 @@ def plan_layout(inputs: Mapping[str,TensorSpec], nodes: Sequence[GraphOp], outpu
         if spec.dtype not in ('float32','float16','bfloat16') and node.kind not in (
                 'copy','reshape_copy','permute_copy','cast','expand_copy','block_scaled_cast','pack_nibbles','index_select','gather','embedding',*STRIDED_TRANSFORM_CODES,*TRANSFORM_CODES,*PREDICATE_CODES,*FACTORY_CODES,*MASK_CODES):
             raise ValueError('nonfloating graph storage requires layout/copy/indexing operations')
-        if node.third is not None and node.kind not in ('where',*ROTARY_CODES,'tp_residual_all_reduce','tp_twoshot_residual_all_reduce','paged_kv_write'):raise ValueError('operator does not accept a third tensor input')
+        if node.third is not None and node.kind not in ('where',*ROTARY_CODES,'tp_residual_all_reduce','tp_twoshot_residual_all_reduce','paged_kv_write','paged_rotary'):raise ValueError('operator does not accept a third tensor input')
         if node.step is not None and node.kind not in ('arange_integer','arange_float'):raise ValueError('only arange has a step')
         if isinstance(node.scalar,bool): raise TypeError('graph scalar must be a finite number')
         try: scalar=struct.unpack('<f',struct.pack('<f',float(node.scalar)))[0]
@@ -300,6 +304,19 @@ def plan_layout(inputs: Mapping[str,TensorSpec], nodes: Sequence[GraphOp], outpu
                     raise ValueError('paged_kv_write requires a (16,) int64 KV pool descriptor tensor')
                 scalar=float(c)
                 spec=TensorSpec((1,),spec.dtype)
+            elif node.kind=='paged_rotary':
+                if (node.right not in ids or node.third not in ids
+                        or spec.shape[3] < 2 or spec.shape[3] % 2 != 0
+                        or scalar!=0.0 or math.copysign(1.,scalar)<0):
+                    raise ValueError('paged_rotary requires even head_dim in 2..256, cos_sin table, kv_desc and zero scalar')
+                b=ids[node.right];c=ids[node.third]
+                table_spec=specs[b]
+                if (table_spec.dtype!=spec.dtype or len(table_spec.shape)!=2
+                        or table_spec.shape[0]<1 or table_spec.shape[1]!=spec.shape[3]*2):
+                    raise ValueError('paged_rotary requires a [max_pos, 2*head_dim] same-dtype cos_sin table')
+                if specs[c]!=TensorSpec((16,),'int64') or c>=8192:
+                    raise ValueError('paged_rotary requires a (16,) int64 KV pool descriptor tensor')
+                scalar=float(c)
             else:
                 if node.right not in ids or node.third is not None or scalar<=0.0:
                     raise ValueError('paged_decode_attention requires q, kv_desc and positive attention scale')

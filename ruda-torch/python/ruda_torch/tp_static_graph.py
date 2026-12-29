@@ -425,6 +425,70 @@ class TensorParallelLayerWeights:
     q_proj_bias: torch.Tensor | None = None
     k_proj_bias: torch.Tensor | None = None
     v_proj_bias: torch.Tensor | None = None
+    q_proj_scale: torch.Tensor | None = None
+    k_proj_scale: torch.Tensor | None = None
+    v_proj_scale: torch.Tensor | None = None
+    o_proj_scale: torch.Tensor | None = None
+    gate_proj_scale: torch.Tensor | None = None
+    up_proj_scale: torch.Tensor | None = None
+    down_proj_scale: torch.Tensor | None = None
+
+
+def quantize_tp_layer_weights_fp8(
+    layer: TensorParallelLayerWeights,
+    *,
+    block_size: tuple[int, int] = (128, 128),
+    fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+) -> TensorParallelLayerWeights:
+    """Quantize a floating ``TensorParallelLayerWeights`` into 2D block-scaled FP8 weights + FP32 scales."""
+    if fp8_dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
+        raise ValueError(f"unsupported FP8 weight dtype {fp8_dtype}")
+    br_req, bc_req = int(block_size[0]), int(block_size[1])
+    if br_req < 1 or bc_req < 1:
+        raise ValueError("FP8 block_size dimensions must be positive")
+    fp8_max = float(torch.finfo(fp8_dtype).max)
+
+    def _quant(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if w.ndim != 2:
+            raise ValueError("expected 2D linear weight matrix")
+        rows, cols = int(w.shape[0]), int(w.shape[1])
+        br = math.gcd(rows, br_req)
+        bc = math.gcd(cols, bc_req)
+        wf = w.detach().float().reshape(rows // br, br, cols // bc, bc)
+        amax = wf.abs().amax(dim=(1, 3))
+        scale = torch.where(amax > 0.0, amax / fp8_max, torch.ones_like(amax)).to(torch.float32).contiguous()
+        inv = (1.0 / scale).unsqueeze(1).unsqueeze(3)
+        q = (wf * inv).clamp(-fp8_max, fp8_max).reshape(rows, cols).to(fp8_dtype).contiguous()
+        return q, scale
+
+    qw, qs = _quant(layer.q_proj_weight)
+    kw, ks = _quant(layer.k_proj_weight)
+    vw, vs = _quant(layer.v_proj_weight)
+    ow, os = _quant(layer.o_proj_weight)
+    gw, gs = _quant(layer.gate_proj_weight)
+    uw, us = _quant(layer.up_proj_weight)
+    dw, ds = _quant(layer.down_proj_weight)
+    return TensorParallelLayerWeights(
+        input_norm_weight=layer.input_norm_weight,
+        q_proj_weight=qw,
+        k_proj_weight=kw,
+        v_proj_weight=vw,
+        o_proj_weight=ow,
+        post_attention_norm_weight=layer.post_attention_norm_weight,
+        gate_proj_weight=gw,
+        up_proj_weight=uw,
+        down_proj_weight=dw,
+        q_proj_bias=layer.q_proj_bias,
+        k_proj_bias=layer.k_proj_bias,
+        v_proj_bias=layer.v_proj_bias,
+        q_proj_scale=qs,
+        k_proj_scale=ks,
+        v_proj_scale=vs,
+        o_proj_scale=os,
+        gate_proj_scale=gs,
+        up_proj_scale=us,
+        down_proj_scale=ds,
+    )
 
 
 def shard_tp_layer_weights(
@@ -492,6 +556,36 @@ def shard_tp_layer_weights(
         sharded["k_b"] = _move(layer.k_proj_bias.narrow(0, kv_start, kv_width))
     if layer.v_proj_bias is not None:
         sharded["v_b"] = _move(layer.v_proj_bias.narrow(0, kv_start, kv_width))
+
+    def _shard_scale(
+        weight: torch.Tensor, scale: torch.Tensor | None, axis: int, start: int, length: int
+    ) -> torch.Tensor | None:
+        if scale is None:
+            return None
+        if scale.ndim != 2 or scale.dtype != torch.float32:
+            raise ValueError("FP8 block scale must be a 2D float32 tensor")
+        if weight.shape[0] % scale.shape[0] != 0 or weight.shape[1] % scale.shape[1] != 0:
+            raise ValueError("FP8 block scale grid must evenly divide weight dimensions")
+        block = int(weight.shape[axis]) // int(scale.shape[axis])
+        if start % block != 0 or length % block != 0:
+            raise ValueError(
+                f"TP shard [{start}:{start + length}] on axis {axis} is not aligned to FP8 scale block {block}"
+            )
+        return _move(scale.narrow(axis, start // block, length // block))
+
+    scale_specs = (
+        ("q_s", layer.q_proj_weight, layer.q_proj_scale, 0, q_start, q_width),
+        ("k_s", layer.k_proj_weight, layer.k_proj_scale, 0, kv_start, kv_width),
+        ("v_s", layer.v_proj_weight, layer.v_proj_scale, 0, kv_start, kv_width),
+        ("o_s", layer.o_proj_weight, layer.o_proj_scale, 1, q_start, q_width),
+        ("gate_s", layer.gate_proj_weight, layer.gate_proj_scale, 0, mlp_start, local_inter),
+        ("up_s", layer.up_proj_weight, layer.up_proj_scale, 0, mlp_start, local_inter),
+        ("down_s", layer.down_proj_weight, layer.down_proj_scale, 1, mlp_start, local_inter),
+    )
+    for key, w_full, s_full, ax, st, ln in scale_specs:
+        s_part = _shard_scale(w_full, s_full, ax, st, ln)
+        if s_part is not None:
+            sharded[key] = s_part
     return sharded
 
 

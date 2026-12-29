@@ -161,6 +161,23 @@ pub fn validate(tensors: &[TensorSpec<'_>], nodes: &[NodeSpec], inputs: usize) -
                     return Err("paged_decode_attention requires a 16-word int64 KV pool descriptor".into());
                 }
             }
+            225 => {
+                if n.b as usize >= out_index || a.dtype > 2 || a.shape.len() != 4 || a.shape.contains(&0)
+                    || a.shape[3] < 2 || a.shape[3] > 256 || a.shape[3] % 2 != 0
+                    || !n.scalar.is_finite() || n.scalar < 0.0 || n.scalar.fract() != 0.0 || n.scalar >= 8192.0 {
+                    return Err("invalid paged_rotary graph operands".into());
+                }
+                let cos_sin = &tensors[n.b as usize];
+                let desc_idx = n.scalar as usize;
+                if cos_sin.dtype != a.dtype || cos_sin.shape.len() != 2 || cos_sin.shape[0] == 0
+                    || cos_sin.shape[1] != a.shape[3] * 2 || desc_idx >= out_index {
+                    return Err("paged_rotary cos_sin table or kv_desc mismatch".into());
+                }
+                let kv_desc = &tensors[desc_idx];
+                if kv_desc.dtype != 4 || kv_desc.shape != [16] {
+                    return Err("paged_rotary requires a 16-word int64 KV pool descriptor".into());
+                }
+            }
             219..=222 => {
                 if n.b as usize >= out_index || a.dtype > 2 || a.shape.contains(&0)
                     || !n.scalar.is_finite() || n.scalar < 0.0 || n.scalar.fract() != 0.0 {
@@ -625,5 +642,18 @@ mod api3_tests {
             TensorSpec{shape:&[1,3,1],strides:&[3,1,1],dtype:1}];
         assert!(validate(&values,&[NodeSpec{op:104,a:0,b:0,scalar:5.}],1).is_ok());
         assert!(validate(&values,&[NodeSpec{op:104,a:0,b:0,scalar:2.}],1).is_err());
+    }
+    #[test]
+    fn paged_rotary_contract_validates_table_and_descriptor() {
+        let x = TensorSpec { shape: &[2, 4, 3, 8], strides: &[96, 24, 8, 1], dtype: 2 };
+        let table = TensorSpec { shape: &[64, 16], strides: &[16, 1], dtype: 2 };
+        let desc = TensorSpec { shape: &[16], strides: &[1], dtype: 4 };
+        let out = TensorSpec { shape: &[2, 4, 3, 8], strides: &[96, 24, 8, 1], dtype: 2 };
+        assert!(validate(&[x, table, desc, out], &[NodeSpec { op: 225, a: 0, b: 1, scalar: 2.0 }], 3).is_ok());
+        let bad_table = TensorSpec { shape: &[64, 8], strides: &[8, 1], dtype: 2 };
+        let x2 = TensorSpec { shape: &[2, 4, 3, 8], strides: &[96, 24, 8, 1], dtype: 2 };
+        let desc2 = TensorSpec { shape: &[16], strides: &[1], dtype: 4 };
+        let out2 = TensorSpec { shape: &[2, 4, 3, 8], strides: &[96, 24, 8, 1], dtype: 2 };
+        assert!(validate(&[x2, bad_table, desc2, out2], &[NodeSpec { op: 225, a: 0, b: 1, scalar: 2.0 }], 3).is_err());
     }
 }

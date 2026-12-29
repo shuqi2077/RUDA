@@ -1,23 +1,27 @@
-"""Production Paged-KV Multi-Bucket Tensor-Parallel StaticGraph Decode Engine.
+"""Production Paged-KV Multi-Bucket Tensor-Parallel StaticGraph Prefill & Decode Engine.
 
 Closes the gap between fixed-shape ``StaticGraph`` capture and dynamic online LLM serving:
 1. ``PagedKvPool``: manages fixed-address GPU physical KV page pools
    ``[num_pages, page_size, local_kv_heads, head_dim]`` across ``W`` TP GPUs, dynamic
-   block-table allocation/freeing, and the 16-word ``int64`` GPU KV descriptor consumed
-   in-graph by ``GraphOp.paged_kv_write`` (op 223) and ``GraphOp.paged_decode_attention`` (op 224).
+   block-table allocation/freeing, per-row ``seq_lens`` and ``query_lens``, and the
+   16-word ``int64`` GPU KV descriptor consumed in-graph by ``GraphOp.paged_kv_write``
+   (op 223), ``GraphOp.paged_decode_attention`` (op 224), and ``GraphOp.paged_rotary`` (op 225).
 2. ``build_paged_tp_decode_graph_ops``: compiles up to 200+ Transformer layers into a
    single ``StaticGraph`` per GPU (leveraging 4096-node / 8192-tensor ``scale_api=1``),
-   automatically switching between low-latency One-Shot AllReduce (op 220) for small batch
-   buckets and high-bandwidth Two-Shot AllReduce (op 222) for large batch buckets.
-3. ``BucketingPagedTpDecodeEngine``: pre-captures a bucketed ``MultiDeviceStaticGraph``
-   pool ``B in {1, 2, 4, 8, 16, 32, ...}`` sharing ONE set of sharded weights, ONE
-   ``PagedKvPool``, and ONE ``GraphWorkspacePool`` per GPU (``1x`` max-bucket workspace VRAM),
-   with ``submit_step() -> PendingPagedDecodeStep`` for zero-overhead CPU/GPU overlap scheduling.
+   supporting position-aware in-graph ``paged_rotary``, FP8 block-scaled TP projections
+   (``block_scaled_cast`` op 218), and automatic switching between low-latency One-Shot
+   AllReduce (op 220) and high-bandwidth Two-Shot AllReduce (op 222).
+3. ``BucketingPagedTpDecodeEngine`` (alias ``PagedTpInferenceEngine``): pre-captures both
+   chunked prefill buckets ``C in prefill_chunk_buckets`` and decode batch buckets
+   ``B in batch_buckets`` sharing ONE set of sharded weights, ONE ``PagedKvPool``, ONE
+   resident RoPE table, and ONE ``GraphWorkspacePool`` per GPU (``1x`` max workspace VRAM),
+   supporting arbitrary-length chunked prefill seamlessly followed by heterogeneous-length
+   multi-request TP decode.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import math
 import sys
 from threading import RLock
@@ -25,7 +29,7 @@ from typing import Any
 
 import torch
 
-from ._graph_spec import GraphOp
+from ._graph_spec import FP8_DTYPES, GraphOp
 from .device_api import normalize_device_index, query_device_count
 from .tp_static_graph import (
     MultiDeviceStaticGraph,
@@ -46,6 +50,32 @@ _DTYPE_CODES = {
 def _get_c_ext():
     pkg = sys.modules.get(__package__ or "")
     return getattr(pkg, "_C", None) if pkg is not None else None
+
+
+def build_rope_cos_sin_cache(
+    max_seq_len: int,
+    head_dim: int,
+    *,
+    base: float = 10000.0,
+    dtype: torch.dtype = torch.bfloat16,
+    device: torch.device | str | int | None = None,
+) -> torch.Tensor:
+    """Build a ``[max_seq_len, 2 * head_dim]`` Neox/Llama/Qwen RoPE ``[cos, sin]`` table."""
+    if max_seq_len < 1:
+        raise ValueError("max_seq_len must be >= 1")
+    if head_dim < 2 or head_dim % 2 != 0 or head_dim > 256:
+        raise ValueError("head_dim must be an even integer in 2..256")
+    if base <= 0.0 or not math.isfinite(base):
+        raise ValueError("RoPE base must be finite and positive")
+    half = head_dim // 2
+    inv_freq = 1.0 / (
+        float(base) ** (torch.arange(0, half, dtype=torch.float32) / float(half))
+    )
+    positions = torch.arange(max_seq_len, dtype=torch.float32)
+    angles = torch.outer(positions, inv_freq)  # [max_seq_len, half]
+    emb = torch.cat((angles, angles), dim=-1)  # [max_seq_len, head_dim]
+    table = torch.cat((emb.cos(), emb.sin()), dim=-1).to(dtype=dtype).contiguous()
+    return table if device is None else table.to(device=device)
 
 
 class PagedKvPool:
@@ -124,14 +154,17 @@ class PagedKvPool:
         self.v_pages: list[list[torch.Tensor]] = []
         self.block_tables: list[torch.Tensor] = []
         self.seq_lens: list[torch.Tensor] = []
+        self.query_lens: list[torch.Tensor] = []
         self.kv_descriptors: list[list[torch.Tensor]] = []
 
         page_shape = (self.num_pages, self.page_size, self.local_kv_heads, self.head_dim)
         for rank, dev in enumerate(self.devices):
             bt = torch.zeros((self.max_batch_size, self.max_blocks_per_seq), dtype=torch.int32).to(device=dev)
             sl = torch.zeros((self.max_batch_size,), dtype=torch.int32).to(device=dev)
+            ql = torch.full((self.max_batch_size,), -1, dtype=torch.int32).to(device=dev)
             self.block_tables.append(bt)
             self.seq_lens.append(sl)
+            self.query_lens.append(ql)
 
             rank_k: list[torch.Tensor] = []
             rank_v: list[torch.Tensor] = []
@@ -146,13 +179,22 @@ class PagedKvPool:
                     v_ptr=vp.data_ptr(),
                     bt_ptr=bt.data_ptr(),
                     sl_ptr=sl.data_ptr(),
+                    ql_ptr=ql.data_ptr(),
                 )
                 rank_desc.append(words.to(device=dev))
             self.k_pages.append(rank_k)
             self.v_pages.append(rank_v)
             self.kv_descriptors.append(rank_desc)
 
-    def _pack_descriptor_words(self, *, k_ptr: int, v_ptr: int, bt_ptr: int, sl_ptr: int) -> torch.Tensor:
+    def _pack_descriptor_words(
+        self,
+        *,
+        k_ptr: int,
+        v_ptr: int,
+        bt_ptr: int,
+        sl_ptr: int,
+        ql_ptr: int = 0,
+    ) -> torch.Tensor:
         words = torch.zeros((16,), dtype=torch.int64)
         words[0] = PAGED_KV_MAGIC
         words[1] = int(k_ptr)
@@ -167,6 +209,7 @@ class PagedKvPool:
         words[10] = self.max_batch_size
         words[11] = 0
         words[12] = self.dtype_code
+        words[13] = int(ql_ptr)
         return words
 
     def _check_open(self) -> None:
@@ -177,6 +220,10 @@ class PagedKvPool:
     def available_pages(self) -> int:
         with self._lock:
             return len(self._free_pages)
+
+    def has_sequence(self, seq_id: int) -> bool:
+        with self._lock:
+            return seq_id in self._seq_blocks
 
     def sequence_length(self, seq_id: int) -> int:
         with self._lock:
@@ -276,21 +323,45 @@ class PagedKvPool:
                     k_rank = k_src[kv_off : kv_off + self.local_kv_heads]  # [local_kv, prompt_len, hd]
                     v_rank = v_src[kv_off : kv_off + self.local_kv_heads]
 
-                    k_pool_cpu = self.k_pages[rank][l_idx].cpu() if self.devices[rank].type != "cpu" else self.k_pages[rank][l_idx]
-                    v_pool_cpu = self.v_pages[rank][l_idx].cpu() if self.devices[rank].type != "cpu" else self.v_pages[rank][l_idx]
-                    for blk_idx, phys_page in enumerate(blocks):
-                        tok_start = blk_idx * self.page_size
-                        tok_end = min(tok_start + self.page_size, prompt_len)
-                        span = tok_end - tok_start
-                        # Page layout is [page_size, local_kv_heads, head_dim]
-                        k_pool_cpu[phys_page, :span].copy_(k_rank[:, tok_start:tok_end].permute(1, 0, 2))
-                        v_pool_cpu[phys_page, :span].copy_(v_rank[:, tok_start:tok_end].permute(1, 0, 2))
-                    if self.devices[rank].type != "cpu":
-                        self.k_pages[rank][l_idx].copy_(k_pool_cpu)
-                        self.v_pages[rank][l_idx].copy_(v_pool_cpu)
+                    dev = self.devices[rank]
+                    if dev.type == "cpu":
+                        for blk_idx, phys_page in enumerate(blocks):
+                            tok_start = blk_idx * self.page_size
+                            tok_end = min(tok_start + self.page_size, prompt_len)
+                            span = tok_end - tok_start
+                            self.k_pages[rank][l_idx][phys_page, :span].copy_(
+                                k_rank[:, tok_start:tok_end].permute(1, 0, 2)
+                            )
+                            self.v_pages[rank][l_idx][phys_page, :span].copy_(
+                                v_rank[:, tok_start:tok_end].permute(1, 0, 2)
+                            )
+                    else:
+                        # Upload only the touched physical pages instead of round-tripping the entire KV pool.
+                        k_page_buf = torch.zeros(
+                            (self.page_size, self.local_kv_heads, self.head_dim), dtype=self.dtype
+                        )
+                        v_page_buf = torch.zeros(
+                            (self.page_size, self.local_kv_heads, self.head_dim), dtype=self.dtype
+                        )
+                        for blk_idx, phys_page in enumerate(blocks):
+                            tok_start = blk_idx * self.page_size
+                            tok_end = min(tok_start + self.page_size, prompt_len)
+                            span = tok_end - tok_start
+                            k_page_buf.zero_()
+                            v_page_buf.zero_()
+                            k_page_buf[:span].copy_(k_rank[:, tok_start:tok_end].permute(1, 0, 2))
+                            v_page_buf[:span].copy_(v_rank[:, tok_start:tok_end].permute(1, 0, 2))
+                            self.k_pages[rank][l_idx][phys_page].copy_(k_page_buf)
+                            self.v_pages[rank][l_idx][phys_page].copy_(v_page_buf)
 
-    def stage_batch_metadata(self, seq_ids: Sequence[int], *, bucket_batch_size: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """Upload ``block_tables`` and ``seq_lens`` for ``seq_ids``, zero-marking padded rows."""
+    def stage_batch_metadata(
+        self,
+        seq_ids: Sequence[int],
+        *,
+        bucket_batch_size: int,
+        query_lens: Sequence[int] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Upload ``block_tables``, ``seq_lens`` and optional ``query_lens`` for ``seq_ids``."""
         with self._lock:
             self._check_open()
             active = len(seq_ids)
@@ -298,18 +369,28 @@ class PagedKvPool:
                 raise ValueError(
                     f"invalid active batch {active} for bucket {bucket_batch_size} (max {self.max_batch_size})"
                 )
+            if query_lens is not None and len(query_lens) != active:
+                raise ValueError(f"query_lens length ({len(query_lens)}) != active batch ({active})")
             bt_cpu = torch.zeros((self.max_batch_size, self.max_blocks_per_seq), dtype=torch.int32)
             sl_cpu = torch.zeros((self.max_batch_size,), dtype=torch.int32)
+            ql_cpu = torch.full((self.max_batch_size,), -1, dtype=torch.int32)
             for row, seq_id in enumerate(seq_ids):
                 if seq_id not in self._seq_blocks:
                     raise KeyError(f"unknown sequence id {seq_id}")
                 blocks = self._seq_blocks[seq_id]
-                sl_cpu[row] = self._seq_lens[seq_id]
+                tot = self._seq_lens[seq_id]
+                sl_cpu[row] = tot
+                if query_lens is not None:
+                    q_len = int(query_lens[row])
+                    if q_len < 0 or q_len > tot:
+                        raise ValueError(f"invalid query_len {q_len} for sequence {seq_id} (total_len={tot})")
+                    ql_cpu[row] = q_len
                 if blocks:
                     bt_cpu[row, : len(blocks)] = torch.tensor(blocks, dtype=torch.int32)
             for rank in range(self.world_size):
                 self.block_tables[rank].copy_(bt_cpu)
                 self.seq_lens[rank].copy_(sl_cpu)
+                self.query_lens[rank].copy_(ql_cpu)
             return bt_cpu, sl_cpu
 
     def kv_descriptor(self, rank: int, layer_idx: int) -> torch.Tensor:
@@ -339,6 +420,7 @@ class PagedKvPool:
             self.v_pages.clear()
             self.block_tables.clear()
             self.seq_lens.clear()
+            self.query_lens.clear()
             self.kv_descriptors.clear()
             self._seq_blocks.clear()
             self._seq_lens.clear()
@@ -350,6 +432,23 @@ class PagedKvPool:
 
     def __exit__(self, *_):
         self.close()
+
+
+def _detect_quantized_block_rows(sharded_layer: Mapping[str, torch.Tensor]) -> dict[str, int]:
+    result: dict[str, int] = {}
+    for prefix in ("q", "k", "v", "o", "gate", "up", "down"):
+        w_key = f"{prefix}_w"
+        s_key = f"{prefix}_s"
+        if s_key in sharded_layer and w_key in sharded_layer:
+            w = sharded_layer[w_key]
+            s = sharded_layer[s_key]
+            w_dt = str(w.dtype).removeprefix("torch.")
+            if w_dt not in FP8_DTYPES and w.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+                raise ValueError(f"unsupported block-scaled weight dtype {w.dtype} for {w_key}")
+            if w.ndim != 2 or s.ndim != 2 or w.shape[0] % s.shape[0] != 0:
+                raise ValueError(f"invalid block-scaled weight/scale shapes for {w_key}")
+            result[w_key] = int(w.shape[0]) // int(s.shape[0])
+    return result
 
 
 def build_paged_tp_decode_graph_ops(
@@ -366,14 +465,21 @@ def build_paged_tp_decode_graph_ops(
     has_final_norm: bool = True,
     has_lm_head: bool = True,
     comm_name: str = "comm",
+    use_paged_rotary: bool = False,
+    cos_sin_name: str = "cos_sin",
+    quantized_block_rows: Mapping[str, int] | None = None,
+    compute_dtype: str = "bfloat16",
     slot_allocator: Callable[[int], int] | None = None,
     slot_offset: int = 0,
     twoshot_threshold: int = 16384,
 ) -> tuple[list[GraphOp], str]:
-    """Construct the Paged-KV multi-layer TP Decode ``StaticGraph`` DAG (supports 1..200+ layers).
+    """Construct the Paged-KV multi-layer TP Prefill/Decode ``StaticGraph`` DAG (1..200+ layers).
 
-    Automatically selects low-latency One-Shot AllReduce (op 220) when ``batch_size * seq_len * hidden_size``
-    is ``<= twoshot_threshold``, and switches to high-bandwidth Two-Shot AllReduce (op 222) for larger buckets.
+    Supports:
+    - Dynamic per-sequence GPU positions via ``GraphOp.paged_rotary`` (``use_paged_rotary=True``).
+    - Block-scaled FP8 TP weights via ``quantized_block_rows`` (fused ``block_scaled_cast`` GEMM).
+    - Automatic switching between low-latency One-Shot AllReduce (op 220) and high-bandwidth
+      Two-Shot AllReduce (op 222) at ``twoshot_threshold``.
     """
     if num_layers < 1:
         raise ValueError("num_layers must be >= 1")
@@ -383,12 +489,15 @@ def build_paged_tp_decode_graph_ops(
         raise ValueError("local_q_heads must be an integer multiple of local_kv_heads")
     if head_dim % 2 != 0 or not 2 <= head_dim <= 256:
         raise ValueError("head_dim must be an even integer in 2..256 for RoPE + Paged Attention")
+    if compute_dtype not in ("float32", "float16", "bfloat16"):
+        raise ValueError(f"unsupported compute_dtype {compute_dtype}")
 
     tokens = batch_size * seq_len
     q_width = local_q_heads * head_dim
     kv_width = local_kv_heads * head_dim
     payload = tokens * hidden_size
     attn_scale = 1.0 / math.sqrt(head_dim)
+    q_blocks = dict(quantized_block_rows) if quantized_block_rows else {}
 
     next_auto_slot = int(slot_offset)
 
@@ -402,6 +511,29 @@ def build_paged_tp_decode_graph_ops(
 
     perm_0213 = _pack_perm((0, 2, 1, 3))
     ops: list[GraphOp] = []
+    f32_cast_cache: dict[str, str] = {}
+
+    def _emit_proj(out_name: str, inp_name: str, layer_prefix: str, w_key: str) -> None:
+        w_full = f"{layer_prefix}_{w_key}"
+        if w_key not in q_blocks:
+            ops.append(GraphOp("mm_rhs_transposed", out_name, inp_name, w_full))
+            return
+        block_r = int(q_blocks[w_key])
+        s_full = f"{layer_prefix}_{w_key[:-2]}_s"
+        w_f32 = f"{out_name}_w_f32"
+        ops.append(GraphOp("block_scaled_cast", w_f32, w_full, s_full, float(block_r)))
+        if compute_dtype == "float32":
+            ops.append(GraphOp("mm_rhs_transposed", out_name, inp_name, w_f32))
+        else:
+            inp_f32 = f32_cast_cache.get(inp_name)
+            if inp_f32 is None:
+                inp_f32 = f"{inp_name}_f32"
+                ops.append(GraphOp("cast", inp_f32, inp_name, dtype="float32"))
+                f32_cast_cache[inp_name] = inp_f32
+            mm_f32 = f"{out_name}_f32"
+            ops.append(GraphOp("mm_rhs_transposed", mm_f32, inp_f32, w_f32))
+            ops.append(GraphOp("cast", out_name, mm_f32, dtype=compute_dtype))
+
     cur = "hidden"
 
     for l_idx in range(num_layers):
@@ -413,9 +545,9 @@ def build_paged_tp_decode_graph_ops(
         q_mm = f"{p}_q_mm"
         k_mm = f"{p}_k_mm"
         v_mm = f"{p}_v_mm"
-        ops.append(GraphOp("mm_rhs_transposed", q_mm, norm1, f"{p}_q_w"))
-        ops.append(GraphOp("mm_rhs_transposed", k_mm, norm1, f"{p}_k_w"))
-        ops.append(GraphOp("mm_rhs_transposed", v_mm, norm1, f"{p}_v_w"))
+        _emit_proj(q_mm, norm1, p, "q_w")
+        _emit_proj(k_mm, norm1, p, "k_w")
+        _emit_proj(v_mm, norm1, p, "v_w")
         if has_qkv_bias:
             ops.append(GraphOp("add_broadcast", f"{p}_q_b_out", q_mm, f"{p}_q_b", 1.0))
             ops.append(GraphOp("add_broadcast", f"{p}_k_b_out", k_mm, f"{p}_k_b", 1.0))
@@ -474,10 +606,14 @@ def build_paged_tp_decode_graph_ops(
             )
         )
 
-        ops.append(GraphOp("rotary_add", f"{p}_q_rot", f"{p}_q_bhsd", "cos", third="sin"))
-        ops.append(GraphOp("rotary_add", f"{p}_k_rot", f"{p}_k_bhsd", "cos", third="sin"))
+        if use_paged_rotary:
+            ops.append(GraphOp.paged_rotary(f"{p}_q_rot", f"{p}_q_bhsd", cos_sin_name, kv_desc))
+            ops.append(GraphOp.paged_rotary(f"{p}_k_rot", f"{p}_k_bhsd", cos_sin_name, kv_desc))
+        else:
+            ops.append(GraphOp("rotary_add", f"{p}_q_rot", f"{p}_q_bhsd", "cos", third="sin"))
+            ops.append(GraphOp("rotary_add", f"{p}_k_rot", f"{p}_k_bhsd", "cos", third="sin"))
 
-        # Scatter new K/V directly into physical Paged KV pool + run Online-Softmax Paged Decode Attention!
+        # Scatter new K/V directly into physical Paged KV pool + run Online-Softmax Paged Causal Attention!
         ops.append(GraphOp.paged_kv_write(f"{p}_kv_written", f"{p}_k_rot", f"{p}_v_bhsd", kv_desc))
         ops.append(
             GraphOp.paged_decode_attention(f"{p}_attn_bhsd", f"{p}_q_rot", kv_desc, scale=attn_scale)
@@ -495,7 +631,7 @@ def build_paged_tp_decode_graph_ops(
         ops.append(
             GraphOp("reshape_copy", f"{p}_attn_flat", f"{p}_attn_bshd", shape=(tokens, q_width))
         )
-        ops.append(GraphOp("mm_rhs_transposed", f"{p}_o_partial", f"{p}_attn_flat", f"{p}_o_w"))
+        _emit_proj(f"{p}_o_partial", f"{p}_attn_flat", p, "o_w")
 
         h_mid = f"{p}_h_mid"
         ops.append(
@@ -514,11 +650,11 @@ def build_paged_tp_decode_graph_ops(
         ops.append(
             GraphOp.rms_norm(norm2, h_mid, f"{p}_post_norm", eps=rms_norm_eps)
         )
-        ops.append(GraphOp("mm_rhs_transposed", f"{p}_gate", norm2, f"{p}_gate_w"))
-        ops.append(GraphOp("mm_rhs_transposed", f"{p}_up", norm2, f"{p}_up_w"))
+        _emit_proj(f"{p}_gate", norm2, p, "gate_w")
+        _emit_proj(f"{p}_up", norm2, p, "up_w")
         ops.append(GraphOp.silu(f"{p}_gate_act", f"{p}_gate"))
         ops.append(GraphOp.mul(f"{p}_mlp_hidden", f"{p}_gate_act", f"{p}_up"))
-        ops.append(GraphOp("mm_rhs_transposed", f"{p}_down_partial", f"{p}_mlp_hidden", f"{p}_down_w"))
+        _emit_proj(f"{p}_down_partial", f"{p}_mlp_hidden", p, "down_w")
 
         cur = f"{p}_h_out"
         ops.append(
@@ -545,7 +681,7 @@ def build_paged_tp_decode_graph_ops(
 
 
 class PendingPagedDecodeStep:
-    """Handle for an in-flight multi-GPU Paged TP Decode step (enables CPU/GPU overlap scheduling)."""
+    """Handle for an in-flight multi-GPU Paged TP step (enables CPU/GPU overlap scheduling)."""
 
     def __init__(
         self,
@@ -555,6 +691,7 @@ class PendingPagedDecodeStep:
         active_batch: int,
         bucket_batch_size: int,
         seq_len: int,
+        valid_seq_len: int | None = None,
         synchronized: bool = False,
     ):
         self._bucket_graph = bucket_graph
@@ -562,23 +699,24 @@ class PendingPagedDecodeStep:
         self.active_batch = int(active_batch)
         self.bucket_batch_size = int(bucket_batch_size)
         self.seq_len = int(seq_len)
+        self.valid_seq_len = int(seq_len if valid_seq_len is None else valid_seq_len)
         self._synchronized = bool(synchronized)
 
     def wait(self) -> torch.Tensor:
-        """Synchronize the multi-GPU ``CUgraphExec`` launch and return ``[active_batch, seq_len, width]``."""
+        """Synchronize the multi-GPU ``CUgraphExec`` launch and return ``[active_batch, valid_seq_len, width]``."""
         if not self._synchronized:
             self._bucket_graph.synchronize()
             self._synchronized = True
         width = int(self._output_tensor.numel()) // (self.bucket_batch_size * self.seq_len)
         return self._output_tensor.as_strided(
-            (self.active_batch, self.seq_len, width),
+            (self.active_batch, self.valid_seq_len, width),
             (self.seq_len * width, width, 1),
             int(self._output_tensor.storage_offset()),
         )
 
 
 class BucketingPagedTpDecodeEngine:
-    """Multi-Bucket Paged-KV TP Decode Engine with shared workspace arenas & async overlap."""
+    """Multi-Bucket Paged-KV TP Prefill & Decode Engine with shared workspace arenas & async overlap."""
 
     def __init__(
         self,
@@ -588,10 +726,13 @@ class BucketingPagedTpDecodeEngine:
         num_kv_heads: int,
         head_dim: int,
         batch_buckets: Sequence[int] = (1, 2, 4, 8, 16),
+        prefill_chunk_buckets: Sequence[int] = (),
         seq_len: int = 1,
         num_pages: int = 256,
         page_size: int = 16,
         max_seq_len: int = 4096,
+        cos_sin_cache: torch.Tensor | None = None,
+        rope_base: float | None = None,
         final_norm_weight: torch.Tensor | None = None,
         lm_head_weight: torch.Tensor | None = None,
         rms_norm_eps: float = 1e-6,
@@ -607,17 +748,47 @@ class BucketingPagedTpDecodeEngine:
         buckets = tuple(sorted({int(b) for b in batch_buckets}))
         if not buckets or buckets[0] < 1:
             raise ValueError("batch_buckets must contain positive integers")
+        prefill_buckets = tuple(sorted({int(c) for c in prefill_chunk_buckets}))
+        if any(c < 1 or c > max_seq_len for c in prefill_buckets):
+            raise ValueError(f"prefill_chunk_buckets must be in 1..{max_seq_len}")
         max_bucket = buckets[-1]
 
-        dtype = layers[0].q_proj_weight.dtype
-        hidden_size = int(layers[0].q_proj_weight.shape[1])
+        # Compute dtype comes from norm weight (remains floating even when linear weights are FP8).
+        dtype = layers[0].input_norm_weight.dtype
+        compute_dtype_name = str(dtype).removeprefix("torch.")
+        hidden_size = int(layers[0].input_norm_weight.shape[0])
         has_qkv_bias = layers[0].q_proj_bias is not None
         if num_heads * head_dim != hidden_size:
             raise ValueError(f"num_heads * head_dim ({num_heads * head_dim}) != hidden_size ({hidden_size})")
 
-        slots_per_bucket = 2 * len(layers)
-        total_slots = max(slots_per_bucket * len(buckets), 16)
-        max_payload = max_bucket * seq_len * hidden_size
+        use_paged_rotary = (
+            cos_sin_cache is not None or rope_base is not None or bool(prefill_buckets)
+        )
+        if use_paged_rotary:
+            if cos_sin_cache is None:
+                cos_sin_cache = build_rope_cos_sin_cache(
+                    max_seq_len,
+                    head_dim,
+                    base=10000.0 if rope_base is None else float(rope_base),
+                    dtype=dtype,
+                )
+            else:
+                if (
+                    cos_sin_cache.ndim != 2
+                    or cos_sin_cache.shape[1] != 2 * head_dim
+                    or cos_sin_cache.dtype != dtype
+                ):
+                    raise ValueError(
+                        f"cos_sin_cache must have shape [max_pos, {2 * head_dim}] and dtype {dtype}"
+                    )
+                cos_sin_cache = cos_sin_cache.detach().contiguous()
+
+        slots_per_graph = 2 * len(layers)
+        total_graphs = len(buckets) + len(prefill_buckets)
+        total_slots = max(slots_per_graph * total_graphs, 16)
+        max_decode_tokens = max_bucket * seq_len
+        max_prefill_tokens = prefill_buckets[-1] if prefill_buckets else 0
+        max_payload = max(max_decode_tokens, max_prefill_tokens) * hidden_size
 
         own_comm = communicator is None
         if communicator is None:
@@ -650,14 +821,17 @@ class BucketingPagedTpDecodeEngine:
             )
 
         self.buckets = buckets
+        self.prefill_chunk_buckets = prefill_buckets
         self.max_batch_size = max_bucket
         self.seq_len = int(seq_len)
+        self.dtype = dtype
         self.hidden_size = hidden_size
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
         self.local_q_heads = local_q_heads
         self.local_kv_heads = local_kv_heads
+        self.use_paged_rotary = use_paged_rotary
         self.twoshot_threshold = int(twoshot_threshold)
         self.communicator = communicator
         self.kv_pool = kv_pool
@@ -666,25 +840,36 @@ class BucketingPagedTpDecodeEngine:
         self._closed = False
         self._lock = RLock()
 
-        self._workspace_pools: list[GraphWorkspacePool] = []
+        self._workspace_pools: list[Any] = []
         self._bucket_graphs: dict[int, MultiDeviceStaticGraph] = {}
         self._bucket_inputs: dict[int, list[dict[str, torch.Tensor]]] = {}
         self._bucket_output_names: dict[int, str] = {}
         self._bucket_allreduce_modes: dict[int, str] = {}
 
+        self._prefill_graphs: dict[int, MultiDeviceStaticGraph] = {}
+        self._prefill_inputs: dict[int, list[dict[str, torch.Tensor]]] = {}
+        self._prefill_output_names: dict[int, str] = {}
+        self._prefill_allreduce_modes: dict[int, str] = {}
+        self._quantized_block_rows: dict[str, int] = {}
+
         try:
             from ._graph import GraphWorkspacePool
 
-            # 1. Shard weights ONCE per rank GPU and share across all batch-size buckets!
+            # 1. Shard weights ONCE per rank GPU and share across ALL prefill & decode buckets!
             shared_rank_weights: list[dict[str, torch.Tensor]] = []
             for rank, dev_idx in enumerate(communicator.devices):
                 dev = torch.device("ruda", dev_idx)
                 self._workspace_pools.append(GraphWorkspacePool(dev))
                 w_map: dict[str, torch.Tensor] = {
                     "comm": communicator.comm_tensor(rank),
-                    "cos": torch.ones((1, 1, seq_len, head_dim), dtype=dtype).to(device=dev),
-                    "sin": torch.zeros((1, 1, seq_len, head_dim), dtype=dtype).to(device=dev),
                 }
+                if use_paged_rotary:
+                    assert cos_sin_cache is not None
+                    w_map["cos_sin"] = cos_sin_cache.to(device=dev)
+                else:
+                    w_map["cos"] = torch.ones((1, 1, seq_len, head_dim), dtype=dtype).to(device=dev)
+                    w_map["sin"] = torch.zeros((1, 1, seq_len, head_dim), dtype=dtype).to(device=dev)
+
                 for l_idx, layer in enumerate(layers):
                     p = f"l{l_idx}"
                     sharded = shard_tp_layer_weights(
@@ -696,6 +881,8 @@ class BucketingPagedTpDecodeEngine:
                         head_dim=head_dim,
                         device=dev,
                     )
+                    if rank == 0 and l_idx == 0:
+                        self._quantized_block_rows = _detect_quantized_block_rows(sharded)
                     for key, val in sharded.items():
                         w_map[f"{p}_{key}"] = val
                     w_map[f"{p}_kv_desc"] = kv_pool.kv_descriptor(rank, l_idx)
@@ -706,17 +893,25 @@ class BucketingPagedTpDecodeEngine:
                 shared_rank_weights.append(w_map)
             self._shared_rank_weights = shared_rank_weights
 
-            # 2. Build buckets from LARGEST to SMALLEST so GraphWorkspacePool allocates each slab ONCE!
-            for b_idx_rev, bucket_b in enumerate(reversed(self.buckets)):
-                bucket_idx = len(self.buckets) - 1 - b_idx_rev
-                slot_base = bucket_idx * slots_per_bucket
-                for _ in range(slots_per_bucket):
-                    communicator.allocate_slot(bucket_b * seq_len * hidden_size)
+            # 2. Build ALL prefill & decode graphs ordered by DESCENDING token footprint
+            #    so GraphWorkspacePool allocates each slab ONCE at its peak size!
+            specs_to_build: list[tuple[str, int, int, int]] = []
+            for idx, b in enumerate(self.buckets):
+                specs_to_build.append(("decode", b, seq_len, idx))
+            for idx, c in enumerate(self.prefill_chunk_buckets):
+                specs_to_build.append(("prefill", 1, c, len(self.buckets) + idx))
+            specs_to_build.sort(key=lambda item: item[1] * item[2], reverse=True)
+
+            for kind, g_batch, g_seq, slot_group_idx in specs_to_build:
+                slot_base = slot_group_idx * slots_per_graph
+                graph_payload = g_batch * g_seq * hidden_size
+                for _ in range(slots_per_graph):
+                    communicator.allocate_slot(graph_payload)
 
                 nodes, out_name = build_paged_tp_decode_graph_ops(
                     num_layers=len(layers),
-                    batch_size=bucket_b,
-                    seq_len=seq_len,
+                    batch_size=g_batch,
+                    seq_len=g_seq,
                     hidden_size=hidden_size,
                     local_q_heads=local_q_heads,
                     local_kv_heads=local_kv_heads,
@@ -725,6 +920,9 @@ class BucketingPagedTpDecodeEngine:
                     has_qkv_bias=has_qkv_bias,
                     has_final_norm=final_norm_weight is not None,
                     has_lm_head=lm_head_weight is not None,
+                    use_paged_rotary=use_paged_rotary,
+                    quantized_block_rows=self._quantized_block_rows,
+                    compute_dtype=compute_dtype_name,
                     slot_offset=slot_base,
                     twoshot_threshold=twoshot_threshold,
                 )
@@ -734,7 +932,7 @@ class BucketingPagedTpDecodeEngine:
                     dev = torch.device("ruda", dev_idx)
                     b_map = dict(shared_rank_weights[rank])
                     b_map["hidden"] = torch.zeros(
-                        (bucket_b * seq_len, hidden_size), dtype=dtype
+                        (g_batch * g_seq, hidden_size), dtype=dtype
                     ).to(device=dev)
                     rank_bindings.append(b_map)
 
@@ -748,12 +946,17 @@ class BucketingPagedTpDecodeEngine:
                     infer_dependencies=True,
                     workspace_pools=self._workspace_pools,
                 )
-                self._bucket_graphs[bucket_b] = graph
-                self._bucket_inputs[bucket_b] = rank_bindings
-                self._bucket_output_names[bucket_b] = out_name
-                self._bucket_allreduce_modes[bucket_b] = (
-                    "twoshot" if (bucket_b * seq_len * hidden_size) > twoshot_threshold else "oneshot"
-                )
+                ar_mode = "twoshot" if graph_payload > twoshot_threshold else "oneshot"
+                if kind == "decode":
+                    self._bucket_graphs[g_batch] = graph
+                    self._bucket_inputs[g_batch] = rank_bindings
+                    self._bucket_output_names[g_batch] = out_name
+                    self._bucket_allreduce_modes[g_batch] = ar_mode
+                else:
+                    self._prefill_graphs[g_seq] = graph
+                    self._prefill_inputs[g_seq] = rank_bindings
+                    self._prefill_output_names[g_seq] = out_name
+                    self._prefill_allreduce_modes[g_seq] = ar_mode
         except Exception:
             self.close()
             raise
@@ -767,6 +970,130 @@ class BucketingPagedTpDecodeEngine:
             if b >= active_batch_size:
                 return b
         return self.buckets[-1]
+
+    def select_prefill_chunk_bucket(self, remaining_tokens: int) -> int:
+        if not self.prefill_chunk_buckets:
+            raise RuntimeError("no prefill_chunk_buckets configured on this engine")
+        if remaining_tokens < 1:
+            raise ValueError("remaining_tokens must be >= 1")
+        max_chunk = self.prefill_chunk_buckets[-1]
+        if remaining_tokens >= max_chunk:
+            return max_chunk
+        for c in self.prefill_chunk_buckets:
+            if c >= remaining_tokens:
+                return c
+        return max_chunk
+
+    def prefill(
+        self,
+        hidden: torch.Tensor,
+        seq_id: int,
+        *,
+        return_all_tokens: bool = False,
+        eager: bool = False,
+    ) -> torch.Tensor:
+        """Prefill an arbitrary-length prompt ``[prompt_len, hidden_size]`` (or ``[1, prompt_len, hidden_size]``)
+        into ``PagedKvPool`` using pre-captured chunked TP StaticGraphs and return ``[1, out_width]``
+        (final token output) or ``[prompt_len, out_width]`` when ``return_all_tokens=True``.
+        """
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("BucketingPagedTpDecodeEngine is closed")
+            if hidden.ndim == 3:
+                if hidden.shape[0] != 1:
+                    raise ValueError("prefill expects single-sequence [prompt_len, H] or [1, prompt_len, H]; use prefill_batch for multiple prompts")
+                hidden_2d = hidden.squeeze(0)
+            elif hidden.ndim == 2:
+                hidden_2d = hidden
+            else:
+                raise ValueError(f"prefill expected 2D or 3D hidden states, got shape {tuple(hidden.shape)}")
+
+            prompt_len, h_dim = int(hidden_2d.shape[0]), int(hidden_2d.shape[1])
+            if prompt_len < 1 or h_dim != self.hidden_size:
+                raise ValueError(
+                    f"invalid prefill hidden shape {(prompt_len, h_dim)} (expected [>=1, {self.hidden_size}])"
+                )
+            if not self.kv_pool.has_sequence(seq_id):
+                self.kv_pool.allocate_sequence(seq_id, 0)
+            cur_len = self.kv_pool.sequence_length(seq_id)
+            if cur_len + prompt_len > self.kv_pool.max_seq_len:
+                raise ValueError(
+                    f"prefill length {cur_len + prompt_len} exceeds max_seq_len={self.kv_pool.max_seq_len}"
+                )
+
+            if not self.prefill_chunk_buckets:
+                if not self.use_paged_rotary or self.seq_len != 1:
+                    raise RuntimeError(
+                        "configure prefill_chunk_buckets (or rope_base/cos_sin_cache with seq_len=1) to run in-graph prefill"
+                    )
+                collected: list[torch.Tensor] = []
+                for tok_idx in range(prompt_len):
+                    tok_out = self.step(
+                        hidden_2d[tok_idx : tok_idx + 1].unsqueeze(0),
+                        [seq_id],
+                        append_new_tokens=True,
+                        eager=eager,
+                    )
+                    if return_all_tokens or tok_idx + 1 == prompt_len:
+                        collected.append(tok_out.squeeze(0).clone())
+                return torch.cat(collected, dim=0) if return_all_tokens else collected[-1]
+
+            src_cpu = hidden_2d.detach().to(device="cpu", dtype=self.dtype).contiguous()
+            collected_chunks: list[torch.Tensor] = []
+            offset = 0
+            while offset < prompt_len:
+                rem = prompt_len - offset
+                chunk_bucket = self.select_prefill_chunk_bucket(rem)
+                step_tokens = min(rem, chunk_bucket)
+
+                self.kv_pool.append_tokens(seq_id, step_tokens)
+                self.kv_pool.stage_batch_metadata(
+                    [seq_id],
+                    bucket_batch_size=1,
+                    query_lens=[step_tokens],
+                )
+
+                padded_cpu = torch.zeros((chunk_bucket, self.hidden_size), dtype=self.dtype)
+                padded_cpu[:step_tokens].copy_(src_cpu[offset : offset + step_tokens])
+                for rank_b in self._prefill_inputs[chunk_bucket]:
+                    rank_b["hidden"].copy_(padded_cpu)
+
+                p_graph = self._prefill_graphs[chunk_bucket]
+                outputs = p_graph.run_eager() if eager else p_graph.replay()
+                out0 = outputs[0][self._prefill_output_names[chunk_bucket]]
+                pending = PendingPagedDecodeStep(
+                    bucket_graph=p_graph,
+                    output_tensor=out0,
+                    active_batch=1,
+                    bucket_batch_size=1,
+                    seq_len=chunk_bucket,
+                    valid_seq_len=step_tokens,
+                    synchronized=False,
+                )
+                chunk_out = pending.wait().squeeze(0)  # [step_tokens, out_width]
+                if return_all_tokens:
+                    collected_chunks.append(chunk_out.clone())
+                elif offset + step_tokens == prompt_len:
+                    collected_chunks.append(chunk_out[step_tokens - 1 : step_tokens].clone())
+                offset += step_tokens
+
+            return torch.cat(collected_chunks, dim=0) if return_all_tokens else collected_chunks[-1]
+
+    def prefill_batch(
+        self,
+        prompts: Sequence[torch.Tensor],
+        seq_ids: Sequence[int],
+        *,
+        return_all_tokens: bool = False,
+        eager: bool = False,
+    ) -> list[torch.Tensor]:
+        """Prefill multiple variable-length prompts into ``PagedKvPool`` for subsequent batched decode."""
+        if len(prompts) != len(seq_ids) or not prompts:
+            raise ValueError("prompts and seq_ids must be non-empty sequences of equal length")
+        return [
+            self.prefill(p, sid, return_all_tokens=return_all_tokens, eager=eager)
+            for p, sid in zip(prompts, seq_ids, strict=True)
+        ]
 
     def submit_step(
         self,
@@ -787,6 +1114,8 @@ class BucketingPagedTpDecodeEngine:
                 raise ValueError(
                     f"hidden shape {tuple(hidden.shape)} != expected {(active_batch, self.seq_len, self.hidden_size)}"
                 )
+            if self.use_paged_rotary and (cos is not None or sin is not None):
+                raise ValueError("engine uses in-graph paged_rotary; do not pass per-step cos/sin")
             bucket_b = self.select_bucket(active_batch)
 
             if append_new_tokens:
@@ -801,17 +1130,17 @@ class BucketingPagedTpDecodeEngine:
                 hidden.detach().to(device="cpu").reshape(active_batch * self.seq_len, self.hidden_size)
             )
 
-            cos_flat = (
-                cos.reshape(1, 1, self.seq_len, self.head_dim).contiguous()
-                if cos is not None
-                else None
-            )
-            sin_flat = (
-                sin.reshape(1, 1, self.seq_len, self.head_dim).contiguous()
-                if sin is not None
-                else None
-            )
-            if cos_flat is not None or sin_flat is not None:
+            if not self.use_paged_rotary and (cos is not None or sin is not None):
+                cos_flat = (
+                    cos.reshape(1, 1, self.seq_len, self.head_dim).contiguous()
+                    if cos is not None
+                    else None
+                )
+                sin_flat = (
+                    sin.reshape(1, 1, self.seq_len, self.head_dim).contiguous()
+                    if sin is not None
+                    else None
+                )
                 for w_map in self._shared_rank_weights:
                     if cos_flat is not None:
                         w_map["cos"].copy_(cos_flat)
@@ -858,19 +1187,29 @@ class BucketingPagedTpDecodeEngine:
             "world_size": self.communicator.world_size,
             "devices": tuple(f"ruda:{d}" for d in self.communicator.devices),
             "buckets": self.buckets,
+            "prefill_chunk_buckets": self.prefill_chunk_buckets,
+            "use_paged_rotary": self.use_paged_rotary,
+            "quantized_projections": dict(self._quantized_block_rows),
             "bucket_allreduce_modes": dict(self._bucket_allreduce_modes),
+            "prefill_allreduce_modes": dict(self._prefill_allreduce_modes),
             "shared_workspace_bytes_per_rank": tuple(p.reserved_bytes for p in self._workspace_pools),
             "shared_workspace_slabs_per_rank": tuple(p.num_slabs for p in self._workspace_pools),
             "available_kv_pages": self.kv_pool.available_pages,
             "num_kv_pages": self.kv_pool.num_pages,
             "page_size": self.kv_pool.page_size,
             "nodes_per_bucket": {b: g.graphs[0].info["nodes"] for b, g in self._bucket_graphs.items()},
+            "nodes_per_prefill_bucket": {
+                c: g.graphs[0].info["nodes"] for c, g in self._prefill_graphs.items()
+            },
         }
 
     def close(self) -> None:
         with self._lock:
             if self._closed:
                 return
+            for g in self._prefill_graphs.values():
+                g.close()
+            self._prefill_graphs.clear()
             for g in self._bucket_graphs.values():
                 g.close()
             self._bucket_graphs.clear()
@@ -888,3 +1227,6 @@ class BucketingPagedTpDecodeEngine:
 
     def __exit__(self, *_):
         self.close()
+
+
+PagedTpInferenceEngine = BucketingPagedTpDecodeEngine

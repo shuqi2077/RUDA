@@ -1,5 +1,7 @@
 mod codebooks;
 mod kernels;
+/// Warp-per-row CUDA decode kernels for GGUF, compiled by the Ruda runtime.
+pub const CUDA_DECODE: &str = include_str!("decode.cuh");
 #[cfg(test)]
 mod tests;
 

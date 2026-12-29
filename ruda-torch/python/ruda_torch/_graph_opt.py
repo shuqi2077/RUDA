@@ -411,24 +411,52 @@ def _fuse_rotary(nodes, outputs, specs):
     producers={n.output:n for n in nodes};replacements={}
     for node in nodes:
         if node.kind not in ('add','add_broadcast') or node.scalar not in (1.,-1.):continue
-        direct=producers.get(node.left);rotated=producers.get(node.right)
-        if any(n is None or n.kind not in ('mul','mul_broadcast') for n in (direct,rotated)):continue
-        source=direct.left;value=specs[source]
-        if (value.dtype not in ('float32','float16','bfloat16') or not value.shape
-                or value.shape[-1]==0 or value.shape[-1]%2):continue
-        cat=producers.get(rotated.left)
-        if cat is None or cat.kind!='cat' or cat.scalar!=len(value.shape)-1:continue
-        negative=producers.get(cat.left);lower=producers.get(cat.right)
-        if negative is None or negative.kind!='neg':continue
-        upper=producers.get(negative.left)
-        half=value.shape[-1]//2;axis=len(value.shape)-1
-        if any(n is None or n.kind!='slice_copy' or n.left!=source
-               or n.shape!=(*value.shape[:-1],half) for n in (lower,upper)):continue
-        if lower.scalar!=axis or upper.scalar!=axis+(half<<3):continue
-        if any(specs[n.output]!=value for n in (direct,rotated,cat,node)):continue
-        if any(specs[name].dtype!=value.dtype for name in (direct.right,rotated.right)):continue
-        replacements[node.output]=GraphOp('rotary_add' if node.scalar==1. else 'rotary_sub',
-            node.output,source,direct.right,third=rotated.right)
+        add_pairs = ((node.left, node.right), (node.right, node.left)) if node.scalar == 1. else ((node.left, node.right),)
+        matched = None
+        for direct_name, rotated_name in add_pairs:
+            direct = producers.get(direct_name)
+            rotated = producers.get(rotated_name)
+            if any(n is None or n.kind not in ('mul','mul_broadcast') for n in (direct,rotated)):
+                continue
+            for source, cos_name in ((direct.left, direct.right), (direct.right, direct.left)):
+                value = specs[source]
+                if (value.dtype not in ('float32','float16','bfloat16') or not value.shape
+                        or value.shape[-1]==0 or value.shape[-1]%2):
+                    continue
+                half = value.shape[-1]//2
+                axis = len(value.shape)-1
+                for cat_name, sin_name in ((rotated.left, rotated.right), (rotated.right, rotated.left)):
+                    cat = producers.get(cat_name)
+                    if cat is None or cat.kind!='cat' or cat.scalar!=axis:
+                        continue
+                    negative = producers.get(cat.left)
+                    lower = producers.get(cat.right)
+                    if negative is None or negative.kind!='neg':
+                        continue
+                    upper = producers.get(negative.left)
+                    if any(n is None or n.kind!='slice_copy' or n.left!=source
+                           or n.shape!=(*value.shape[:-1],half) for n in (lower,upper)):
+                        continue
+                    if lower.scalar!=axis or upper.scalar!=axis+(half<<3):
+                        continue
+                    if any(specs[n.output]!=value for n in (direct,rotated,cat,node)):
+                        continue
+                    if any(specs[name].dtype!=value.dtype for name in (cos_name,sin_name)):
+                        continue
+                    matched = GraphOp(
+                        'rotary_add' if node.scalar==1. else 'rotary_sub',
+                        node.output,
+                        source,
+                        cos_name,
+                        third=sin_name,
+                    )
+                    break
+                if matched is not None:
+                    break
+            if matched is not None:
+                break
+        if matched is not None:
+            replacements[node.output] = matched
     if not replacements:return nodes,()
     return _prune(tuple(replacements.get(n.output,n) for n in nodes),outputs)
 
@@ -573,7 +601,7 @@ def plan_storage(layout: Layout, *, reuse: bool = False) -> tuple[int, ...]:
         op, a, b = layout.words[3*i:3*i+3]
         if op in (161, 172):
             used_vals = (a,)
-        elif op in (147, 201, 202, 223):
+        elif op in (147, 201, 202, 223, 225):
             used_vals = (a, b, int(layout.scalars[i]))
         elif op in (220, 222):
             used_vals = (a, b, decode_tp_residual_scalar(layout.scalars[i])[1])

@@ -71,6 +71,9 @@ fn prepare(state_client: &ComputeClient<CudaRuntime>, ts: &[View], n: &NodeSpec,
 {
     if let Some(kernel)=super::graph_factory::prepare(state_client,ts,n,output) {return kernel;}
     if let Some(kernel)=super::graph_reduce::prepare(state_client,ts,n,output) {return kernel;}
+    if n.op == 225 {
+        return super::paged_graph::prepare_rotary_node(state_client,ts,n,output);
+    }
     if n.op == 223 {
         return super::paged_graph::prepare_write_node(state_client,ts,n,output);
     }
@@ -259,7 +262,7 @@ pub extern "C" fn ruda_torch_graph_tp_api_version() -> u32 { 2 }
 pub extern "C" fn ruda_torch_graph_scale_api_version() -> u32 { 1 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn ruda_torch_graph_paged_kv_api_version() -> u32 { 1 }
+pub extern "C" fn ruda_torch_graph_paged_kv_api_version() -> u32 { 2 }
 
 pub(super) fn execute_on_worker(native: &NativeStaticGraph, eager: bool) -> Result<(), String> {
     let (result, indexing_result) = {

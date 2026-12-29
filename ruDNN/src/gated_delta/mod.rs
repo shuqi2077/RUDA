@@ -1,4 +1,6 @@
 mod kernel;
+/// Streaming GDN for GGUF's reordered value heads and sigmoid output gating.
+pub const CUDA_GDN_SIGMOID: &str = include_str!("sigmoid.cuh");
 mod chunk;
 mod chunk_kernel;
 mod prepared;
