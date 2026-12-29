@@ -1039,7 +1039,8 @@ class BucketingPagedTpDecodeEngine:
                 return torch.cat(collected, dim=0) if return_all_tokens else collected[-1]
 
             src_cpu = hidden_2d.detach().to(device="cpu", dtype=self.dtype).contiguous()
-            collected_chunks: list[torch.Tensor] = []
+            full_out: torch.Tensor | None = None
+            last_out: torch.Tensor | None = None
             offset = 0
             while offset < prompt_len:
                 rem = prompt_len - offset
@@ -1072,12 +1073,22 @@ class BucketingPagedTpDecodeEngine:
                 )
                 chunk_out = pending.wait().squeeze(0)  # [step_tokens, out_width]
                 if return_all_tokens:
-                    collected_chunks.append(chunk_out.clone())
+                    if full_out is None:
+                        full_out = torch.empty(
+                            (prompt_len, int(chunk_out.shape[1])),
+                            dtype=chunk_out.dtype,
+                            device=chunk_out.device,
+                        )
+                    full_out[offset : offset + step_tokens].copy_(chunk_out)
                 elif offset + step_tokens == prompt_len:
-                    collected_chunks.append(chunk_out[step_tokens - 1 : step_tokens].clone())
+                    last_out = chunk_out[step_tokens - 1 : step_tokens].clone()
                 offset += step_tokens
 
-            return torch.cat(collected_chunks, dim=0) if return_all_tokens else collected_chunks[-1]
+            if return_all_tokens:
+                assert full_out is not None
+                return full_out
+            assert last_out is not None
+            return last_out
 
     def prefill_batch(
         self,

@@ -197,6 +197,7 @@ def multi_gpu_bridge():
     torch.utils.rename_privateuse1_backend("ruda")
 
     dev_cb = cb([u32, u32, u64, ct.POINTER(u64)], dev_runtime)
+    packed_cb = cb([u32], lambda *a: 0)
     graph_cb = cb([u32, ct.POINTER(vp), vp, sz, ct.POINTER(StaticNode), sz, sz, u32, ct.POINTER(u64)], graph_fn)
     chan_cb = cb(
         [
@@ -218,6 +219,7 @@ def multi_gpu_bridge():
     run_cb = cb([u32, ct.POINTER(vp), ct.POINTER(vp), sz], tp_runner_fn)
 
     cpp.initialize_device_runtime(ct.cast(dev_cb, vp).value)
+    cpp.initialize_packed(ct.cast(packed_cb, vp).value)
     cpp.initialize_graph(ct.cast(graph_cb, vp).value)
     cpp.initialize_tp_graph(ct.cast(chan_cb, vp).value, ct.cast(run_cb, vp).value)
 
@@ -472,17 +474,17 @@ def test_paged_tp_inference_engine_chunked_prefill_paged_rotary_and_fp8_cpp_prot
         # paged_decode_attention (224), AND paged_rotary (225) across ruda:0 and ruda:1!
         assert {218, 223, 224, 225}.issubset(all_ops)
 
-        # Chunked prefill of length 11 (8-chunk + 3-token remainder in 4-chunk) + length 5 (4-chunk + 1-token in 4-chunk)
+        # Chunked prefill of length 11 (8 + 3) and 3-chunk length 19 (8 + 8 + 3) with return_all_tokens=True!
         p1 = engine.prefill(torch.zeros((11, hidden), dtype=torch.bfloat16), seq_id=100)
-        p2 = engine.prefill(torch.zeros((5, hidden), dtype=torch.bfloat16), seq_id=200, return_all_tokens=True)
+        p2 = engine.prefill(torch.zeros((19, hidden), dtype=torch.bfloat16), seq_id=200, return_all_tokens=True)
         assert p1.shape == (1, 24)
-        assert p2.shape == (5, 24)
+        assert p2.shape == (19, 24)
         assert engine.kv_pool.sequence_length(100) == 11
-        assert engine.kv_pool.sequence_length(200) == 5
+        assert engine.kv_pool.sequence_length(200) == 19
 
         # Seamless transition into batched heterogeneous-length TP decode!
         dec = engine.step(torch.zeros((2, 1, hidden), dtype=torch.bfloat16), [100, 200])
         assert dec.shape == (2, 1, 24)
         assert engine.kv_pool.sequence_length(100) == 12
-        assert engine.kv_pool.sequence_length(200) == 6
+        assert engine.kv_pool.sequence_length(200) == 20
 
