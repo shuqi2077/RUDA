@@ -219,6 +219,7 @@ def multi_gpu_bridge():
     run_cb = cb([u32, ct.POINTER(vp), ct.POINTER(vp), sz], tp_runner_fn)
 
     cpp.initialize_device_runtime(ct.cast(dev_cb, vp).value)
+    cpp.initialize_eager_arithmetic(True)
     cpp.initialize_packed(ct.cast(packed_cb, vp).value)
     cpp.initialize_graph(ct.cast(graph_cb, vp).value)
     cpp.initialize_tp_graph(ct.cast(chan_cb, vp).value, ct.cast(run_cb, vp).value)

@@ -1026,17 +1026,35 @@ class BucketingPagedTpDecodeEngine:
                     raise RuntimeError(
                         "configure prefill_chunk_buckets (or rope_base/cos_sin_cache with seq_len=1) to run in-graph prefill"
                     )
-                collected: list[torch.Tensor] = []
+                full_out_fallback: torch.Tensor | None = None
+                last_out_fallback: torch.Tensor | None = None
                 for tok_idx in range(prompt_len):
                     tok_out = self.step(
                         hidden_2d[tok_idx : tok_idx + 1].unsqueeze(0),
                         [seq_id],
                         append_new_tokens=True,
                         eager=eager,
-                    )
-                    if return_all_tokens or tok_idx + 1 == prompt_len:
-                        collected.append(tok_out.squeeze(0).clone())
-                return torch.cat(collected, dim=0) if return_all_tokens else collected[-1]
+                    ).squeeze(0)
+                    if return_all_tokens:
+                        if full_out_fallback is None:
+                            full_out_fallback = torch.empty(
+                                (prompt_len, int(tok_out.shape[1])),
+                                dtype=tok_out.dtype,
+                                device=tok_out.device,
+                            )
+                        full_out_fallback[tok_idx : tok_idx + 1].copy_(tok_out)
+                    elif tok_idx + 1 == prompt_len:
+                        last_out_fallback = torch.empty(
+                            tuple(tok_out.shape),
+                            dtype=tok_out.dtype,
+                            device=tok_out.device,
+                        )
+                        last_out_fallback.copy_(tok_out)
+                if return_all_tokens:
+                    assert full_out_fallback is not None
+                    return full_out_fallback
+                assert last_out_fallback is not None
+                return last_out_fallback
 
             src_cpu = hidden_2d.detach().to(device="cpu", dtype=self.dtype).contiguous()
             full_out: torch.Tensor | None = None
@@ -1081,7 +1099,13 @@ class BucketingPagedTpDecodeEngine:
                         )
                     full_out[offset : offset + step_tokens].copy_(chunk_out)
                 elif offset + step_tokens == prompt_len:
-                    last_out = chunk_out[step_tokens - 1 : step_tokens].clone()
+                    tail_slice = chunk_out[step_tokens - 1 : step_tokens]
+                    last_out = torch.empty(
+                        tuple(tail_slice.shape),
+                        dtype=tail_slice.dtype,
+                        device=tail_slice.device,
+                    )
+                    last_out.copy_(tail_slice)
                 offset += step_tokens
 
             if return_all_tokens:
