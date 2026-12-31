@@ -161,6 +161,8 @@ mod qwen_kernels;
 mod qwen_graph;
 mod qwen_flash;
 mod qwen_prefill;
+mod dash_moe_kernels;
+mod dash_moe_graph;
 mod attention_prefill;
 mod attention_mma;
 mod attention_wide;
@@ -241,6 +243,7 @@ pub struct Descriptor {
     dtype: u32,
 }
 
+#[derive(Clone)]
 struct View { handle: Handle, shape: Vec<usize>, strides: Vec<usize>, len: usize, dtype: u32 }
 
 fn element_bytes(dtype: u32) -> usize {

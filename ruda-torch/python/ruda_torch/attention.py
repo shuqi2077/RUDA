@@ -11,11 +11,12 @@ from ._architecture_ops import masked_softmax,positions,precision_context,work_d
 
 _native_lock = RLock()
 _native_ready = False
+_window_native_ready = False
 _indexed_native_ready = False
 
 
 def _initialize_dense(indexed=False):
-    global _native_ready, _indexed_native_ready
+    global _native_ready, _window_native_ready, _indexed_native_ready
     from . import _C, _native
     with _native_lock:
         if not _native_ready:
@@ -26,6 +27,15 @@ def _initialize_dense(indexed=False):
                 raise RuntimeError('dense attention API mismatch; rebuild both native libraries')
             _C.initialize_dense_attention(ctypes.cast(_native.ruda_torch_dense_attention,ctypes.c_void_p).value)
             _native_ready = True
+        if (not _window_native_ready
+                and hasattr(_C, 'initialize_dense_attention_window')
+                and hasattr(_native, 'ruda_torch_dense_attention_window_api_version')):
+            _native.ruda_torch_dense_attention_window_api_version.restype = ctypes.c_uint32
+            if (_native.ruda_torch_dense_attention_window_api_version()==1
+                    and getattr(_C, 'dense_attention_window_api_version', 0)==1):
+                _C.initialize_dense_attention_window(
+                    ctypes.cast(_native.ruda_torch_dense_attention_window, ctypes.c_void_p).value)
+                _window_native_ready = True
         if indexed and not _indexed_native_ready:
             version=getattr(_native,'ruda_torch_indexed_dense_attention_api_version',None)
             if version is None or getattr(_C,'indexed_dense_attention_api_version',0)!=1:
@@ -38,7 +48,7 @@ def _initialize_dense(indexed=False):
     return _C
 
 
-def _fused_dense(query,key,value,mask,p,causal,scale,gqa,tensor_group=None,global_heads=None,head_start=None,rng_state=None,precision='fp32'):
+def _fused_dense(query,key,value,mask,p,causal,scale,gqa,tensor_group=None,global_heads=None,head_start=None,rng_state=None,precision='fp32',window_size=0):
     batch = broadcast_shapes(query.shape[:-3],key.shape[:-3],value.shape[:-3])
     if gqa:
         heads,kv_heads = query.shape[-3],key.shape[-3]
@@ -86,7 +96,9 @@ def _fused_dense(query,key,value,mask,p,causal,scale,gqa,tensor_group=None,globa
                 and type(query) is torch.Tensor and tensor_group is None and global_heads is None
                 and head_start is None and rng_state is None):
             native=_initialize_dense()
-            if hasattr(native,'dense_attention_inference'):
+            if hasattr(native,'dense_attention_inference') and (window_size==0 or _window_native_ready):
+                if window_size:
+                    return native.dense_attention_inference(q,k,v,mask,list(shape),kind,causal,scale,window_size).reshape(*batch,heads,l,dv)
                 return native.dense_attention_inference(q,k,v,mask,list(shape),kind,causal,scale).reshape(*batch,heads,l,dv)
         from ._dense_ops import eager_forward,indexed_forward
         if tensor_group is None and global_heads is None and head_start is None and rng_state is None:
@@ -100,7 +112,7 @@ def _fused_dense(query,key,value,mask,p,causal,scale,gqa,tensor_group=None,globa
 
 
 def scaled_dot_product_attention(query,key,value,*,attn_mask=None,dropout_p=0.,is_causal=False,
-                                 scale=None,enable_gqa=False,tensor_group=None,global_heads=None,head_start=None,rng_state=None,precision='fp32'):
+                                 scale=None,enable_gqa=False,tensor_group=None,global_heads=None,head_start=None,rng_state=None,precision='fp32',window_size=None):
     """First-order MHA/GQA attention; tensor operations stay on the source device.
 
     RUDA uses plane-cooperative fused online softmax and recomputed backward,
@@ -110,6 +122,7 @@ def scaled_dot_product_attention(query,key,value,*,attn_mask=None,dropout_p=0.,i
     prefill uses Tensor Cores; other shapes retain the online-softmax kernel.
     Boolean masks use True=allowed; floating masks are added before softmax.
     precision='flash' opts into BF16 Flash storage/gradient boundaries for native 512x128, dropout-free unmasked/causal inputs.
+    window_size=<int> restricts unmasked causal attention to [pos - window_size + 1 .. pos] natively in Tensor Core prefill.
     """
     if query.ndim<3 or key.ndim!=query.ndim or value.ndim!=query.ndim:
         raise ValueError('attention requires [...,heads,tokens,features] operands')
@@ -121,6 +134,14 @@ def scaled_dot_product_attention(query,key,value,*,attn_mask=None,dropout_p=0.,i
         raise ValueError('invalid attention dropout/causal/GQA policy')
     if is_causal and attn_mask is not None:
         raise ValueError('supply either an attention mask or causal masking, not both')
+    if window_size is not None:
+        if type(window_size) is not int or window_size<=0:
+            raise ValueError('window_size must be a positive integer or None')
+        if not is_causal or attn_mask is not None:
+            raise ValueError('window_size requires unmasked causal attention (is_causal=True, attn_mask=None)')
+        if precision=='flash':
+            raise ValueError('flash precision does not support sliding window_size')
+    eff_window=0 if (window_size is None or query.shape[-2]<=window_size) else window_size
     factor=query.shape[-1]**-.5 if scale is None else float(scale)
     if precision not in ('fp32','flash'):
         raise ValueError('attention precision must be fp32 or flash')
@@ -134,8 +155,32 @@ def scaled_dot_product_attention(query,key,value,*,attn_mask=None,dropout_p=0.,i
         if key.shape[-3]!=value.shape[-3] or query.shape[-3]%key.shape[-3]:
             raise ValueError('GQA query heads must divide the common KV head count')
     if query.device.type=='ruda' and query.dtype in (torch.float16,torch.bfloat16,torch.float32) and query.shape[-1]>0 and value.shape[-1]>0:
+        if eff_window:
+            l_len,k_len,d_q,d_v=query.shape[-2],key.shape[-2],query.shape[-1],value.shape[-1]
+            native_window_ok=False
+            if (not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+                    and type(query) is torch.Tensor and dropout_p==0 and precision=='fp32'
+                    and tensor_group is None and global_heads is None and head_start is None and rng_state is None
+                    and query.dtype in (torch.float16,torch.bfloat16)
+                    and l_len>=16 and k_len>0 and 0<d_q<=128 and d_q%16==0 and d_v==d_q
+                    and eff_window<=0xffffffff
+                    and math.prod(query.shape[:-3])<=65535 and query.shape[-3]<=65535):
+                from . import get_device_capability
+                cap=get_device_capability(query.device)
+                _initialize_dense()
+                native_window_ok=(_window_native_ready
+                    and ((query.dtype==torch.float16 and cap>=(7,0))
+                         or (query.dtype==torch.bfloat16 and cap>=(8,0))))
+            if native_window_ok:
+                return _fused_dense(query,key,value,attn_mask,dropout_p,is_causal,factor,enable_gqa,
+                    tensor_group,global_heads,head_start,rng_state,precision,eff_window)
+            from .block_attention import block_scaled_dot_product_attention
+            return block_scaled_dot_product_attention(query,key,value,attn_mask=None,
+                dropout_p=dropout_p,is_causal=True,scale=factor,enable_gqa=enable_gqa,
+                causal_offset=0,window_size=(eff_window-1,0),tensor_group=tensor_group,
+                global_heads=global_heads,head_start=head_start,rng_state=rng_state)
         return _fused_dense(query,key,value,attn_mask,dropout_p,is_causal,factor,enable_gqa,
-            tensor_group,global_heads,head_start,rng_state,precision)
+            tensor_group,global_heads,head_start,rng_state,precision,0)
     if tensor_group is not None or global_heads is not None or head_start is not None or rng_state is not None:
         raise ValueError('globally indexed attention requires the RUDA native attention path')
     if enable_gqa:
@@ -152,6 +197,8 @@ def scaled_dot_product_attention(query,key,value,*,attn_mask=None,dropout_p=0.,i
             row=positions(query.shape[-2],query.device).unsqueeze(-1)
             col=positions(key.shape[-2],key.device).unsqueeze(0)
             allowed=col<=row
+            if eff_window:
+                allowed=allowed & (row<col+eff_window)
         elif attn_mask is not None:
             if attn_mask.device!=query.device:
                 raise ValueError('attention mask must be on the input device')

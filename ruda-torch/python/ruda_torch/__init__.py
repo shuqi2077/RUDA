@@ -180,9 +180,15 @@ def _physical_cuda_ordinal(device=None):
     if hasattr(_C, "physical_cuda_ordinal") and _device_runtime_available:
         return _physical_cuda_ordinal_for(idx, c_ext=_C)
     if idx == 0 and hasattr(_native, "ruda_torch_cuda_device_index"):
-        _native.ruda_torch_cuda_device_index.argtypes = []
-        _native.ruda_torch_cuda_device_index.restype = ctypes.c_uint32
-        return int(_native.ruda_torch_cuda_device_index())
+        _native.ruda_torch_cuda_device_index.argtypes = [ctypes.POINTER(ctypes.c_uint32)]
+        _native.ruda_torch_cuda_device_index.restype = ctypes.c_int
+        out = ctypes.c_uint32(0)
+        if _native.ruda_torch_cuda_device_index(ctypes.byref(out)) != 0:
+            _native.ruda_torch_error.restype = ctypes.c_char_p
+            err = _native.ruda_torch_error()
+            msg = err.decode("utf-8", errors="replace") if err else "RUDA native error"
+            raise RuntimeError(f"ruda_torch_cuda_device_index failed: {msg}")
+        return int(out.value)
     return idx
 
 
@@ -199,12 +205,16 @@ def _is_in_bad_fork():
 
 def get_amp_supported_dtype():
     """Dtypes accepted by torch.autocast(device_type="ruda")."""
-    return [torch.float16, torch.bfloat16]
+    return [torch.float16, torch.bfloat16] if is_bf16_supported() else [torch.float16]
 
 
 def is_bf16_supported(including_emulation=False):
-    _ = including_emulation
-    return True
+    major, _minor = get_device_capability()
+    if major >= 8:
+        return True
+    if including_emulation and os.environ.get("RUDA_CUDA_COMPILER", "").strip().lower() == "nvrtc":
+        return True
+    return False
 
 
 def is_fp8_supported(device=None):
@@ -888,3 +898,21 @@ from .transformers_context_parallel import (ContextParallelCausalLM, shard_conte
     context_parallel_cross_entropy, context_parallel_router_loss, register_transformers_ring_attention)
 from .deepseek_mtp import (DeepseekMtpForCausalLM,DeepseekMtpPredictor,DeepseekMtpTrainingOutput,DeepseekMtpTrainer,
                           load_deepseek_mtp,parallelize_deepseek_mtp)
+from .cuda_compat import (
+    cuda_compat,
+    is_cuda_compat_enabled,
+    remap_cuda_device,
+    restore_cuda,
+    suspend_cuda_compat,
+    transfer_to_ruda,
+)
+from .inference_opt import (
+    OptimizationReport,
+    infer_unlimited_ocr_batch,
+    optimize_transformers_inference,
+    sparse_kv_gather_decode_attend,
+    warmup,
+)
+
+if os.environ.get("RUDA_TORCH_TRANSFER_CUDA", "").strip().lower() in ("1", "true", "yes", "on"):
+    transfer_to_ruda()

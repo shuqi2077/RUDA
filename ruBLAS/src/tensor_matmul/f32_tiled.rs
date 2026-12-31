@@ -12,9 +12,24 @@ pub(super) fn try_launch<R: Runtime>(a: &RudaTensor<R>, b: &RudaTensor<R>, out: 
         && [a, b, out].iter().all(|x| x.qparams.is_none() && x.meta.num_dims() == a.meta.num_dims()
             && x.client.same_execution_queue(&a.client) && x.meta.shape().iter().all(|&v| v != 0))
         && matches!(a.meta.num_dims(), 2 | 3) {
-        for strategy in [Strategy::DoubleAsyncCyclicCmma(Default::default()),
-            Strategy::DoubleCyclicCmma(Default::default()), Strategy::SimpleCyclicCmma(Default::default())] {
-            match launch_matmul_with_precision(&strategy, a.clone(), b.clone(), out.clone(), math) {
+        let strategies: &[Strategy] = if a.client.features().copy_async {
+            &[
+                Strategy::DoubleAsyncCyclicCmma(Default::default()),
+                Strategy::DoubleCyclicCmma(Default::default()),
+                Strategy::SimpleCyclicCmma(Default::default()),
+            ]
+        } else if a.client.properties().hardware.max_shared_memory_size >= 98304 {
+            &[
+                Strategy::DoubleCyclicCmma(Default::default()),
+                Strategy::SimpleCyclicCmma(Default::default()),
+            ]
+        } else {
+            &[
+                Strategy::SimpleCyclicCmma(Default::default()),
+            ]
+        };
+        for strategy in strategies {
+            match launch_matmul_with_precision(strategy, a.clone(), b.clone(), out.clone(), math) {
                 Ok(()) => return Ok(true),
                 Err(MatmulSetupError::Unavailable(_) | MatmulSetupError::InvalidConfig(_)
                     | MatmulSetupError::Vectorization(_)) => {},

@@ -63,18 +63,25 @@ fn indexed_vector<E:Numeric+RudaElement,I:Int+RudaElement>(input:&Tensor<E>,indi
 }
 
 #[ruda(launch)]
-fn selected_direct<E:Numeric+RudaElement,I:Int+RudaElement,V:Size>(input:&Tensor<E>,indices:&Tensor<I>,output:&mut Tensor<E>,
-    inner:usize,bound:usize,#[comptime] reverse:bool)
+fn selected_direct<E:Numeric+RudaElement,I:Int+RudaElement>(input:&Tensor<E>,indices:&Tensor<I>,output:&mut Tensor<E>,
+    inner:usize,bound:usize,#[comptime] vector:bool,#[comptime] reverse:bool)
 {
     let p=ABSOLUTE_POS as usize;
     let mut length=output.len();if comptime!(reverse) {length=input.len();}
-    if p<length/V::value() {
-        let row=p/(inner/V::value());let column=p%(inner/V::value());
+    if comptime!(vector) {
+        if p<length/4 {
+            let row=p/(inner/4);let column=p%(inner/4);
+            let index=usize::cast_from(indices[row%indices.len()]);
+            let source=(row/indices.len()*bound+index)*(inner/4)+column;
+            let packed=input.slice(0usize,input.len()).into_vectorized().with_vector_size::<Const<4>>();
+            let mut target=output.slice_mut(0usize,output.len()).into_vectorized().with_vector_size::<Const<4>>();
+            if comptime!(reverse) {target[source]=packed[p];}else {target[p]=packed[source];}
+        }
+    } else if p<length {
+        let row=p/inner;let column=p%inner;
         let index=usize::cast_from(indices[row%indices.len()]);
-        let source=(row/indices.len()*bound+index)*(inner/V::value())+column;
-        let packed=input.slice(0usize,input.len()).into_vectorized().with_vector_size::<V>();
-        let mut target=output.slice_mut(0usize,output.len()).into_vectorized().with_vector_size::<V>();
-        if comptime!(reverse) {target[source]=packed[p];}else {target[p]=packed[source];}
+        let source=(row/indices.len()*bound+index)*inner+column;
+        if comptime!(reverse) {output[source]=input[p];}else {output[p]=input[source];}
     }
 }
 
@@ -95,13 +102,12 @@ fn try_selected_direct(a:&View,indices:&View,out:&View,axis:usize,reverse:bool)-
     assert_eq!(shape,selected.shape);
     if selected.len==0 {return true;}
     let inner=indexed.shape[axis+1..].iter().product::<usize>();
-    let vector=inner%4==0 && [a,out].iter().all(|v|v.handle.offset_start.unwrap_or(0)%(4*element_bytes(v.dtype)) as u64==0);
+    let vector=inner>=4 && inner%4==0 && [a,out].iter().all(|v|v.handle.offset_start.unwrap_or(0)%(4*element_bytes(v.dtype)) as u64==0);
     let width=if vector {4}else {1};let c=client();
     macro_rules! data {($e:ty)=>{{
-        macro_rules! run {($i:ty,$v:ty)=>{selected_direct::prepare::<$e,$i,CudaRuntime>(&c,grid(selected.len/width),RudaDim::new_1d(128),<$v as Size>::value(),
-            a.arg(),indices.arg(),out.arg(),inner,indexed.shape[axis],reverse)};}
-        if indices.dtype==4 {if vector {run!(i64,Const<4>)}else {run!(i64,Const<1>)}}
-        else if vector {run!(i32,Const<4>)}else {run!(i32,Const<1>)}
+        macro_rules! run {($i:ty)=>{selected_direct::prepare::<$e,$i,CudaRuntime>(&c,grid(selected.len/width),RudaDim::new_1d(128),
+            a.arg(),indices.arg(),out.arg(),inner,indexed.shape[axis],vector,reverse)};}
+        if indices.dtype==4 {run!(i64)} else {run!(i32)}
     }};}
     let prepared=match out.dtype {0=>data!(f32),1=>data!(f16),2=>data!(bf16),3|8=>data!(u8),4=>data!(i64),5=>data!(i32),6=>data!(i16),7=>data!(i8),9=>data!(f64),_=>unreachable!()};
     let (task,count,args,origin)=prepared.into_parts();origin.launch(task,count,args);

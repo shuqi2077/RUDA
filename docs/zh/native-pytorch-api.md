@@ -52,6 +52,18 @@ Rust／C++ 要求基础 ABI 10。可选功能各自协商版本：graph 3、trai
 
 原生 eager 后端不安装通用 CPU 回退。算子不支持、能力缺失及设备错误直接传播。CUDA 与 RUDA 张量使用不同分配，不能因为在同一 GPU 上就混用。
 
+### 可选 `torch.cuda` 兼容重映射
+
+第三方脚本或 `trust_remote_code` 模型若硬编码了 `.cuda()`、`device="cuda"`、`torch.autocast("cuda")` 或 `torch.cuda.*` 设备／流／显存／RNG 查询，可显式启用可逆的 Python 兼容层（默认不自动开启）：
+
+| 入口 | 行为 |
+| --- | --- |
+| `ruda_torch.transfer_to_ruda(*, patch_is_cuda=None, enable_triton=False, patch_distributed=True, disable_cuda_extensions=True)` | 将 Python 层 `cuda` 设备构造、张量／模块 `.cuda()` 与 `.to("cuda")`、张量工厂 `device="cuda"`、`torch.autocast("cuda")`、`torch.load(..., map_location="cuda")` 及 `torch.cuda.*` 查询重定向至 `ruda:0`；也可通过 `import ruda_torch.contrib.transfer_to_ruda` 或导入前设置 `RUDA_TORCH_TRANSFER_CUDA=1` 启用。 |
+| `ruda_torch.restore_cuda()` | 恢复被 `transfer_to_ruda` 修改的全部 PyTorch 属性与环境变量。 |
+| `ruda_torch.cuda_compat(**kwargs)`／`ruda_torch.suspend_cuda_compat()` | 作用域级启用或当前线程临时旁路兼容重映射。 |
+
+默认保持 `tensor.is_cuda == False` 并屏蔽 Transformers 的 CUDA 专用 `flash_attn`／`xformers` 探测，避免 Python 分支将 `ruda:0` 张量送入预编译 C++ `at::cuda` 扩展；传入 `enable_triton=True` 时自动配置 `TRITON_DEFAULT_BACKEND=ruda` 与 `RUDA_TRITON_DEVICE=ruda` 并开启 `is_cuda` 分支。源码：[cuda_compat.py](../../ruda-torch/python/ruda_torch/cuda_compat.py)、[Unlimited-OCR 示例](../../ruda-torch/python/examples/unlimited_ocr_infer.py)。
+
 ## 科学计算算子
 
 默认 `ruda` 数学后端使用原生 RUDA GPU kernel，不以 CPU 数值运算回退；显式 `nvidia` 选择使用上文所述已接入的厂商库路径。scientific API 1 提供 FP64 与复数存储；dtype 支持按算子划分，不代表所有随机、注意力、训练或图算子都支持这些类型。基础 FP64／复数算术、归约、矩阵乘、索引及实数／复数 view 转换可用；FP64 `erf` 要求 `RUDA_CUDA_COMPILER=nvrtc`，直接 PTX 不支持。
@@ -145,6 +157,8 @@ restored = torch.fft.irfft(spectrum, n=7, norm='ortho')
 符合条件的归一化前向在末轴宽度 512–16384 时缓存 FP32 行数据；LayerNorm 使用中心化方差，保存的统计量为 FP32。其他宽度、HF 专用 RMSNorm 舍入和反向保留原内核。连续末轴的 softmax／log-softmax 前向在相同宽度范围内，且 `RUDA_TORCH_SOFTMAX` 未设置或为 `auto` 时采用行缓存路径；`warp`／`scalar` 显式选择、其他布局及反向保留原分派。普通 softmax 的指数计算不变。
 
 `ruda_torch.enable_transformers_fused(model, attention=None)` 将 Qwen2、Qwen3、Llama、Mistral、Qwen3Moe、Granite、Mixtral 家族中符合条件的 HF RMSNorm、SiLU 门控 MLP 和旋转位置编码模块连接到融合实现。Mixtral 专家投影使用 `w1`／`w3`／`w2`。按支持的 HF 类及模块契约匹配，不按模型相似性推断支持。自定义 forward、自定义或带 hook 的激活函数、张量并行 MLP 变体保留原执行；参数身份、投影模块及 checkpoint key 不变。`attention='native'` 还为该模型选择原生注意力，要求 Transformers 提供按模型选择 attention 的 API。源码：[transformers_fused.py](../../ruda-torch/python/ruda_torch/transformers_fused.py)。
+
+针对标准 HF 解码器／编码器与 `trust_remote_code` 自定义多模态／MoE 模型（如 `Qwen3`、`Qwen3-Embedding`、`Jina-Reranker`、`baidu/Unlimited-OCR-2`、`DeepSeek-V2/OCR`），可显式调用 `ruda_torch.optimize_transformers_inference(model, *, fuse_moe=True, rebind_moe_views=True, fuse_norm=True, fuse_mlp=True, pack_mlp_weights=True, pack_qkv_weights=True, fast_sdpa=True, bypass_causal_mask=True, fuse_rotary=True, fuse_sparse_decode=True, chunk_kv_cache=True, return_report=False)`：将 `nn.ModuleList` SwiGLU 专家打包为 `grouped_gemm` 权重库，并将稠密层 `(q_proj, k_proj, v_proj)` 与 `(gate_proj, up_proj)` 合并打包后把原参数重绑定为切片视图（零额外显存、保持 `state_dict` 键不变），在无填充输入上绕过 4D `torch.vmap` 因果／滑窗掩码物化并将 GQA 与因果滑窗层直通原生 Tensor Core Flash Prefill（`ruda_torch.scaled_dot_product_attention(..., window_size=W)`），融合标准及 Gemma `(1 + weight)` 型 `RMSNorm`、`SwiGLU`、`RoPE`，将 DASH 解码阶段的全序列 FP32 注意力替换为 $O(1)$ 稀疏 KV gather，并为 `ruda` 上的 `DynamicCache` 启用分块预分配原地追加；配合 `ruda_torch.warmup(model, seq_lengths=(64, 512, 2048))` 可按长度桶预热编译，生成的 PTX 按设备指纹、编译器后端与动态库 Build-ID 默认跨进程持久化缓存于 `~/.cache/ruda`（可通过 `RUDA_PTX_CACHE_DIR` 指定目录或 `RUDA_PTX_CACHE=0` 关闭）。此外 2D `1×1` 投影卷积与非重叠 `kernel == stride` 视觉 Patch Embedding 卷积自动直通 `ruBLAS` Tensor Core `mm`／`addmm`。源码：[inference_opt.py](../../ruda-torch/python/ruda_torch/inference_opt.py)、[_spatial.py](../../ruda-torch/python/ruda_torch/_spatial.py)。
 
 ## 稠密注意力
 

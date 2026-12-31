@@ -1,5 +1,7 @@
 using DenseAttention = int (*)(uint32_t,const Descriptor*,size_t,uint32_t,bool,float,float,uint64_t,uint64_t,bool);
 DenseAttention dense_attention_native = nullptr;
+using DenseAttentionWindow = int (*)(uint32_t,const Descriptor*,size_t,uint32_t,bool,uint32_t,float,float,uint64_t,uint64_t,bool);
+DenseAttentionWindow dense_attention_window_native = nullptr;
 using IndexedDenseAttention = int (*)(uint32_t,const Descriptor*,size_t,uint32_t,bool,float,float,uint64_t,uint64_t,bool,int64_t,int64_t);
 IndexedDenseAttention indexed_dense_attention_native = nullptr;
 using AttentionDropout = int (*)(const Descriptor*,const int64_t*,float,uint64_t,uint64_t);
@@ -18,13 +20,15 @@ void attention_dropout_call(const std::vector<at::Tensor>& tensors,const std::ve
 }
 
 void dense_attention_dispatch(uint32_t op,const std::vector<at::Tensor>& tensors,
-    uint32_t mask_kind,const std::vector<int64_t>& score_shape,bool causal,
+    uint32_t mask_kind,const std::vector<int64_t>& score_shape,bool causal,uint32_t window_size,
     double scale,double p,uint64_t seed,uint64_t counter,bool need_mask,bool indexed,int64_t global_heads,int64_t head_start) {
-  TORCH_CHECK(indexed?bool(indexed_dense_attention_native):bool(dense_attention_native),
+  TORCH_CHECK(indexed?bool(indexed_dense_attention_native):bool(window_size?bool(dense_attention_window_native):bool(dense_attention_native)),
     "RUDA dense attention API unavailable; rebuild Rust and C++ libraries");
   TORCH_CHECK(op<=1 && tensors.size()==(op==0?6:10) && mask_kind<=2,"invalid dense attention command");
   TORCH_CHECK(std::isfinite(scale) && std::isfinite(float(scale)) && p>=0 && p<=1,"invalid dense attention scale/dropout");
   TORCH_CHECK(!causal || mask_kind==0,"causal and explicit masks are mutually exclusive");
+  TORCH_CHECK(window_size==0 || (op==0 && causal && mask_kind==0 && p==0 && !indexed),
+    "native sliding-window dense attention requires unmasked causal inference without dropout");
   for(size_t i=0;i<tensors.size();++i) {
     const auto& t=tensors[i];
     if(i<3 || (op==1 && i>=6 && i<9)) {
@@ -53,6 +57,7 @@ void dense_attention_dispatch(uint32_t op,const std::vector<at::Tensor>& tensors
   std::vector<Descriptor> ds; ds.reserve(args.size());
   for(const auto& arg:args) ds.push_back(arg.desc);
   if(indexed)check(indexed_dense_attention_native(op,ds.data(),ds.size(),mask_kind,causal,float(scale),float(p),seed,counter,need_mask,global_heads,head_start));
+  else if(window_size)check(dense_attention_window_native(op,ds.data(),ds.size(),mask_kind,causal,window_size,float(scale),float(p),seed,counter,need_mask));
   else check(dense_attention_native(op,ds.data(),ds.size(),mask_kind,causal,float(scale),float(p),seed,counter,need_mask));
   if(op==1)for(size_t i=6;i<9;++i)if(!tensors[i].is_contiguous())tensors[i].copy_(native_tensors[i]);
 }
@@ -60,23 +65,23 @@ void dense_attention_dispatch(uint32_t op,const std::vector<at::Tensor>& tensors
 void dense_attention_call(uint32_t op,const std::vector<at::Tensor>& tensors,
     uint32_t mask_kind,const std::vector<int64_t>& score_shape,bool causal,
     double scale,double p,uint64_t seed,uint64_t counter,bool need_mask) {
-  dense_attention_dispatch(op,tensors,mask_kind,score_shape,causal,scale,p,seed,counter,need_mask,false,0,0);
+  dense_attention_dispatch(op,tensors,mask_kind,score_shape,causal,0,scale,p,seed,counter,need_mask,false,0,0);
 }
 
 at::Tensor dense_attention_inference(const at::Tensor& q,const at::Tensor& k,const at::Tensor& v,
-    const at::Tensor& mask,const std::vector<int64_t>& score_shape,uint32_t mask_kind,bool causal,double scale) {
+    const at::Tensor& mask,const std::vector<int64_t>& score_shape,uint32_t mask_kind,bool causal,double scale,uint32_t window_size=0) {
   TORCH_CHECK(!c10::GradMode::is_enabled(),"dense inference requires disabled autograd");
   TORCH_CHECK(q.dim()==4 && k.dim()==4 && v.dim()==4,"dense inference requires canonical rank-four operands");
   auto output=at::empty({q.size(0),q.size(1),q.size(2),v.size(3)},q.options());
   auto stats=at::empty({q.size(0)*q.size(1)*q.size(2),2},q.options().dtype(at::kFloat));
-  dense_attention_call(0,{q,k,v,mask,output,stats},mask_kind,score_shape,causal,scale,0.,0,0,false);
+  dense_attention_dispatch(0,{q,k,v,mask,output,stats},mask_kind,score_shape,causal,window_size,scale,0.,0,0,false,false,0,0);
   return output;
 }
 
 void indexed_dense_attention_call(uint32_t op,const std::vector<at::Tensor>& tensors,
     uint32_t mask_kind,const std::vector<int64_t>& score_shape,bool causal,
     double scale,double p,uint64_t seed,uint64_t counter,bool need_mask,int64_t global_heads,int64_t head_start) {
-  dense_attention_dispatch(op,tensors,mask_kind,score_shape,causal,scale,p,seed,counter,need_mask,true,global_heads,head_start);
+  dense_attention_dispatch(op,tensors,mask_kind,score_shape,causal,0,scale,p,seed,counter,need_mask,true,global_heads,head_start);
 }
 
 std::atomic<bool> dense_dispatch_ready{false}, dense_flash_ready{false};

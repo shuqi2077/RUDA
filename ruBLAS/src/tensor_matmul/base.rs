@@ -54,7 +54,7 @@ fn prepare_matmul_pipelined_inner<R: Runtime>(lhs:RudaTensor<R>,rhs:RudaTensor<R
     f32_math:F32MathMode,epilogue:Option<(RudaTensor<R>,f32,f32)>,allow_split:bool)->Result<Vec<ruda_kernel::dsl::prelude::PreparedKernel<R>>,MatmulSetupError> {
     use crate::kernel_ir::{components::{tile::TileMatmulKind,stage::PartitionBuffering},
         definition::{MatmulProblem,TilingBlueprint,TilingScheme,MatmulGlobalElems},
-        routines::{BlueprintStrategy,double_buffering::AsyncCyclicDoubleBufferingAlgorithm,simple::SimpleAlgorithm}};
+        routines::{BlueprintStrategy,double_buffering::{AsyncCyclicDoubleBufferingAlgorithm,CyclicDoubleBufferingAlgorithm},simple::SimpleAlgorithm}};
     use ruda_kernel::{dsl::prelude::AddressType,tiling::{TileSize,PartitionSize,StageSize,
         ruda_count::{RudaCountStrategy,GlobalOrder,HyperrudaBlueprint}}};
     fn canonical<R:Runtime>(tensor:&RudaTensor<R>,transposed:bool)->bool {
@@ -145,17 +145,28 @@ fn prepare_matmul_pipelined_inner<R: Runtime>(lhs:RudaTensor<R>,rhs:RudaTensor<R
     let output=out.binding();
     if !packed_inputs {
         if problem.m>=64 && problem.n>=64 && problem.k>=64 {
-            match crate::kernel_ir::launch::launch_tiling::prepare_ref::<R,AsyncCyclicDoubleBufferingAlgorithm>(
-                &client,left.clone(),right.clone(),output.clone(),&BlueprintStrategy::default(),&types) {
-                Ok(kernel)=>return Ok(vec![kernel]),
-                Err(MatmulSetupError::Unavailable(_) | MatmulSetupError::InvalidConfig(_) | MatmulSetupError::Vectorization(_))=>{},
-                Err(error)=>return Err(error),
+            let res = if client.features().copy_async {
+                Some(crate::kernel_ir::launch::launch_tiling::prepare_ref::<R,AsyncCyclicDoubleBufferingAlgorithm>(
+                    &client,left.clone(),right.clone(),output.clone(),&BlueprintStrategy::default(),&types))
+            } else if client.properties().hardware.max_shared_memory_size >= 98304 {
+                Some(crate::kernel_ir::launch::launch_tiling::prepare_ref::<R,CyclicDoubleBufferingAlgorithm>(
+                    &client,left.clone(),right.clone(),output.clone(),&BlueprintStrategy::default(),&types))
+            } else {
+                None
+            };
+            if let Some(r) = res {
+                match r {
+                    Ok(kernel)=>return Ok(vec![kernel]),
+                    Err(MatmulSetupError::Unavailable(_) | MatmulSetupError::InvalidConfig(_) | MatmulSetupError::Vectorization(_))=>{},
+                    Err(error)=>return Err(error),
+                }
             }
         }
         return crate::kernel_ir::launch::launch_tiling::prepare_ref::<R,SimpleAlgorithm>(
             &client,left,right,output,&BlueprintStrategy::default(),&types).map(|kernel|vec![kernel]);
     }
     if client.features().matmul.mma.contains(&mma) && client.features().alignment
+        && client.features().copy_async
         && problem.m>=64 && problem.n>=64 && problem.k>=64
         && problem.m%64==0 && problem.n%64==0 && problem.k%64==0
         && problem.rhs_layout==ruda_kernel::tiling::MatrixLayout::ColMajor {
@@ -174,6 +185,18 @@ fn prepare_matmul_pipelined_inner<R: Runtime>(lhs:RudaTensor<R>,rhs:RudaTensor<R
             &client,left,right,output,&BlueprintStrategy::Forced(plan),&types).map(|kernel|vec![kernel]);
     }
     if problem.m<64 || problem.n<128 || problem.k<128 {
+        return crate::kernel_ir::launch::launch_tiling::prepare_ref::<R,SimpleAlgorithm>(
+            &client,left,right,output,&BlueprintStrategy::default(),&types).map(|kernel|vec![kernel]);
+    }
+    if !client.features().copy_async {
+        if client.properties().hardware.max_shared_memory_size >= 98304 {
+            match crate::kernel_ir::launch::launch_tiling::prepare_ref::<R,CyclicDoubleBufferingAlgorithm>(
+                &client,left.clone(),right.clone(),output.clone(),&BlueprintStrategy::default(),&types) {
+                Ok(kernel)=>return Ok(vec![kernel]),
+                Err(MatmulSetupError::Unavailable(_) | MatmulSetupError::InvalidConfig(_) | MatmulSetupError::Vectorization(_))=>{},
+                Err(error)=>return Err(error),
+            }
+        }
         return crate::kernel_ir::launch::launch_tiling::prepare_ref::<R,SimpleAlgorithm>(
             &client,left,right,output,&BlueprintStrategy::default(),&types).map(|kernel|vec![kernel]);
     }
@@ -345,7 +368,14 @@ pub fn matmul_with_precision<R: Runtime>(
                 && lhs.meta.num_dims() == 2 && rhs.meta.num_dims() == 2
                 && lhs.meta.shape()[0] >= 32 && lhs.meta.shape()[1] >= 256 && rhs.meta.shape()[1] >= 128
             {
-                match launch_matmul_with_precision(&Strategy::DoubleAsyncCyclicCmma(Default::default()),
+                let cmma_strat = if lhs.client.features().copy_async {
+                    Strategy::DoubleAsyncCyclicCmma(Default::default())
+                } else if lhs.client.properties().hardware.max_shared_memory_size >= 98304 {
+                    Strategy::DoubleCyclicCmma(Default::default())
+                } else {
+                    Strategy::SimpleCyclicCmma(Default::default())
+                };
+                match launch_matmul_with_precision(&cmma_strat,
                     lhs.clone(), rhs.clone(), out.clone(), f32_math)
                 {
                     Ok(()) => return Ok(out),

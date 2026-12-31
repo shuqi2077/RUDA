@@ -36,6 +36,12 @@ pub unsafe fn prepare_grouped_matmul_nt<R:Runtime>(input:&RudaTensor<R>,weights:
             return Err(GroupedMatmulError("grouped graph requires contiguous non-quantized same-device/same-queue U32-indexed bindings"));
         }
     }
+    if strategy == GroupedStrategy::Auto && m > 0 && m <= 32 && kernel::warp_grouped_supported(input, m, n) {
+        return Ok(GroupedKernelPlan {
+            kernels: vec![kernel::prepare_warp_grouped_nt(input, weights, row_experts, output, e, n, k, m)],
+            workspace: Vec::new(),
+        });
+    }
     if strategy!=GroupedStrategy::Scalar {
         if regroup::supported(input,e,n) {return Ok(regroup::prepare(input,weights,row_experts,output));}
         if strategy==GroupedStrategy::TensorCore {
@@ -44,11 +50,15 @@ pub unsafe fn prepare_grouped_matmul_nt<R:Runtime>(input:&RudaTensor<R>,weights:
     }
     let mut kernels=Vec::new();
     if m!=0 {
-        let dim=RudaDim::new(input.client.properties(),m*n);
-        kernels.push(kernel::grouped_nt::prepare::<R>(&input.client,
-            calculate_ruda_count_elemwise(&input.client,m*n,dim),dim,input.clone().into_array_arg(),
-            weights.clone().into_array_arg(),row_experts.clone().into_array_arg(),output.clone().into_array_arg(),
-            e as u32,n as u32,k as u32,input.dtype.into()));
+        if strategy == GroupedStrategy::Auto && kernel::warp_grouped_supported(input, m, n) {
+            kernels.push(kernel::prepare_warp_grouped_nt(input, weights, row_experts, output, e, n, k, m));
+        } else {
+            let dim=RudaDim::new(input.client.properties(),m*n);
+            kernels.push(kernel::grouped_nt::prepare::<R>(&input.client,
+                calculate_ruda_count_elemwise(&input.client,m*n,dim),dim,input.clone().into_array_arg(),
+                weights.clone().into_array_arg(),row_experts.clone().into_array_arg(),output.clone().into_array_arg(),
+                e as u32,n as u32,k as u32,input.dtype.into()));
+        }
     }
     Ok(GroupedKernelPlan {kernels,workspace:Vec::new()})
 }

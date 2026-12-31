@@ -3,7 +3,7 @@ import sys
 import torch
 from torch._prims_common import suggest_memory_format
 from . import _C
-from ._ops import _dtypes, _registry, fill_, sum_dim
+from ._ops import _dtypes, _registry, addmm, fill_, mm, sum_dim
 
 
 def _parameters(values, rank, name, *, default=None, minimum=0):
@@ -83,8 +83,69 @@ def _run_conv(op, a, b, shape, params, dtype=None):
     return result
 
 
+def _try_direct_gemm_conv2d(a, weight, bias, shape, stride, padding, dilation, groups):
+    """Fast path for 1x1 projections and non-overlapping ViT/SAM/CLIP patch embeddings.
+
+    Routes eligible FP16/BF16 ``ruda`` 2D convolutions directly through ``ruBLAS``
+    tiled Tensor Core ``mm``/``addmm``, avoiding full-image FP32 output buffers
+    and non-multiple-of-32 channel modulo indexing in ``spatial_gemm``.
+    """
+    if (
+        a.ndim != 4
+        or groups != 1
+        or a.device.type != "ruda"
+        or a.dtype not in (torch.float16, torch.bfloat16)
+        or a.is_conj()
+        or a.is_neg()
+        or weight.is_conj()
+        or weight.is_neg()
+        or (bias is not None and (bias.is_conj() or bias.is_neg()))
+        or padding != (0, 0)
+        or dilation != (1, 1)
+    ):
+        return None
+
+    n, ic, h, w = a.shape
+    oc, _, kh, kw = weight.shape
+    _, _, oh, ow = shape
+    m = n * oh * ow
+    k_dim = ic * kh * kw
+    if m == 0 or max(m, oc, k_dim) > 2**31 - 1:
+        return None
+
+    is_pointwise = (kh, kw) == (1, 1) and stride == (1, 1)
+    is_patch_embed = (kh, kw) == stride and (kh > 1 or kw > 1)
+    if not (is_pointwise or is_patch_embed):
+        return None
+
+    out_fmt = suggest_memory_format(a)
+    if is_pointwise:
+        if a.is_contiguous(memory_format=torch.channels_last):
+            x_2d = a.permute(0, 2, 3, 1).reshape(m, ic)
+        else:
+            x_2d = a.permute(0, 2, 3, 1).contiguous().reshape(m, ic)
+    else:
+        src = a if (h == oh * kh and w == ow * kw) else a[:, :, : oh * kh, : ow * kw]
+        x_2d = (
+            src.reshape(n, ic, oh, kh, ow, kw)
+            .permute(0, 2, 4, 1, 3, 5)
+            .contiguous()
+            .reshape(m, k_dim)
+        )
+
+    w_t = weight.contiguous().reshape(oc, k_dim).t()
+    y_2d = addmm(bias.contiguous(), x_2d, w_t) if bias is not None else mm(x_2d, w_t)
+    return y_2d.reshape(n, oh, ow, oc).permute(0, 3, 1, 2).contiguous(memory_format=out_fmt)
+
+
 def convolution(a, weight, bias, stride, padding, dilation, transposed, output_padding, groups):
     shape, params = _conv_shape(a, weight, bias, stride, padding, dilation, transposed, output_padding, groups)
+    if not transposed and a.ndim == 4:
+        fast = _try_direct_gemm_conv2d(
+            a, weight, bias, shape, params[0:2], params[2:4], params[4:6], params[8]
+        )
+        if fast is not None:
+            return fast
     math_dtype = torch.float64 if a.dtype == torch.float64 else torch.float32
     x,w=_math_inputs((a,weight),(shape,))
     result = _run_conv(3 if transposed else 0, x, w, shape, params, math_dtype)

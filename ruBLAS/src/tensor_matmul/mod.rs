@@ -42,7 +42,7 @@ pub use fused::{GemmActivation, FusedGemmStrategy, matmul_bias_activation};
 pub use complex::{ComplexGemmOptions, complex_gemm};
 pub use triangular::{TriangularSolveOptions, triangular_solve};
 pub use gemv_search::*;
-pub use gemv::{launch_gemv_low_precision, prepare_gemv_low_precision};
+pub use gemv::{launch_gemv_low_precision, prepare_gemv_low_precision, launch_gemv_batched, launch_addmm_gemv_low_precision};
 #[cfg(feature = "ptx-export")]
 pub use mma_pipeline::mma_pipeline as export_mma_pipeline;
 #[cfg(feature = "ptx-export")]

@@ -18,10 +18,15 @@ class Type:
     shape: tuple | None
     elem: str
     pointee: str | None = None
+    block_shape: tuple | None = None
 
     @property
     def is_tensor(self) -> bool:
         return self.shape is not None
+
+    @property
+    def is_block_ptr(self) -> bool:
+        return self.block_shape is not None
 
     @property
     def numel(self) -> int:
@@ -31,7 +36,7 @@ class Type:
         return n
 
     def scalar(self) -> "Type":
-        return Type(None, self.elem, self.pointee)
+        return Type(None, self.elem, self.pointee, self.block_shape)
 
     def with_elem(self, elem: str, pointee: str | None = None) -> "Type":
         return Type(self.shape, elem, pointee)
@@ -50,9 +55,14 @@ def parse_type(text: str) -> Type:
             inner = inner[m.end():]
         scalar = parse_type(inner)
         return Type(tuple(dims), scalar.elem, scalar.pointee)
-    if text.startswith("!tt.ptr<"):
-        inner = text[len("!tt.ptr<"):-1].split(",")[0]
-        return Type(None, "ptr", parse_type(inner).elem)
+    if text.startswith("!tt.ptr<") and text.endswith(">"):
+        inner = split_top(text[len("!tt.ptr<"):-1])[0]
+        target = parse_type(inner)
+        return Type(None, "ptr", target.elem, target.shape)
+    if text.startswith("<") and text.endswith(">"):
+        inner = split_top(text[1:-1])[0]
+        target = parse_type(inner)
+        return Type(None, "ptr", target.elem, target.shape)
     if text == "index":
         return Type(None, "i64")
     if re.fullmatch(r"(f16|bf16|f32|f64|i1|i8|i16|i32|i64)", text):

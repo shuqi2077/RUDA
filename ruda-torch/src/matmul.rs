@@ -119,7 +119,8 @@ fn launch_with_precision(op: u32, a: &View, b: &View, out: &View, math: F32MathM
         return;
     }
     if op == 7 && (2..=4).contains(&a.shape[0]) && matches!(a.dtype, 1 | 2)
-        && a.strides[1] == 1 && b.strides[0] == 1 && a.shape[1] % 64 == 0 {
+        && a.strides[1] == 1 && b.strides[0] == 1 && a.shape[1] % 64 == 0
+        && client().features().copy_async {
         match rublas::tensor_matmul::launch_matmul_pipelined_counted(
             primitives::tensor(a), primitives::tensor(b), primitives::tensor(out), math) {
             Ok(launches) => {
@@ -133,8 +134,9 @@ fn launch_with_precision(op: u32, a: &View, b: &View, out: &View, math: F32MathM
             Err(error) => panic!("RUDA ruBLAS narrow GEMM failed: {error}"),
         }
     }
-    if op == 7 && (1..=4).contains(&a.shape[0]) && matches!(a.dtype, 1 | 2) {
-        match rublas::tensor_matmul::launch_gemv_low_precision(
+    let small_rows = if op == 30 { a.shape[1] } else { a.shape[0] };
+    if (1..=8).contains(&small_rows) && matches!(a.dtype, 0 | 1 | 2) {
+        match rublas::tensor_matmul::launch_gemv_batched(
             primitives::tensor(a), primitives::tensor(b), primitives::tensor(out)) {
             Ok(()) => {
                 finish_dispatch(&client());
@@ -144,7 +146,7 @@ fn launch_with_precision(op: u32, a: &View, b: &View, out: &View, math: F32MathM
             }
             Err(MatmulSetupError::Unavailable(_) | MatmulSetupError::InvalidConfig(_)
                 | MatmulSetupError::Vectorization(_)) => {}
-            Err(error) => panic!("RUDA ruBLAS GEMV failed: {error}"),
+            Err(error) => panic!("RUDA ruBLAS batched GEMV failed: {error}"),
         }
     }
     if op==7 && a.dtype==2 && out.dtype==2
@@ -260,7 +262,23 @@ fn addmm_with_precision(bias: &View, a: &View, b: &View, out: &View, alpha: f32,
         ADDMM_EPILOGUES.fetch_add(1,Ordering::Relaxed);
         return;
     }
-    if matches!(a.dtype,1|2) && a.shape[0]>1 && policy()!=Policy::Scalar {
+    if (1..=8).contains(&a.shape[0]) && matches!(a.dtype, 0 | 1 | 2) && policy() != Policy::Scalar {
+        match rublas::tensor_matmul::launch_addmm_gemv_low_precision(
+            primitives::tensor(bias), primitives::tensor(a), primitives::tensor(b),
+            primitives::tensor(out), alpha, beta,
+        ) {
+            Ok(()) => {
+                finish_dispatch(&client);
+                RUBLAS_CALLS.fetch_add(1, Ordering::Relaxed);
+                LAUNCHES.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            Err(MatmulSetupError::Unavailable(_) | MatmulSetupError::InvalidConfig(_)
+                | MatmulSetupError::Vectorization(_)) => {}
+            Err(error) => panic!("RUDA fused GEMV addmm failed: {error}"),
+        }
+    }
+    if matches!(a.dtype,1|2) && a.shape[0]>1 && policy()!=Policy::Scalar && client.features().copy_async {
         match rublas::tensor_matmul::launch_addmm_pipelined_counted(primitives::tensor(bias),primitives::tensor(a),
             primitives::tensor(b),primitives::tensor(out),alpha,beta,F32MathMode::Strict) {
             Ok(count)=>{finish_dispatch(&client);RUBLAS_CALLS.fetch_add(1,Ordering::Relaxed);LAUNCHES.fetch_add(count as u64,Ordering::Relaxed);return;}

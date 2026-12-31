@@ -26,9 +26,9 @@ fn load_keys<F: Float + RudaElement>(keys: &Array<F>, stage: &mut SharedMemory<F
 pub(super) fn flash<F: Float + RudaElement>(
     query: &Array<F>, keys: &Array<F>, values: &Array<F>, output: &mut Array<F>,
     mask: &Tensor<f32>, stats: &mut Array<f32>,
-    queries: u32, key_count: u32, heads: u32, kv_heads: u32, scale: f32,
+    queries: u32, key_count: u32, heads: u32, kv_heads: u32, scale: f32, window: u32,
     #[comptime] width: usize, #[comptime] causal: bool, #[comptime] mask_kind: u32,
-    #[comptime] asynchronous: bool,
+    #[comptime] asynchronous: bool, #[comptime] sliding: bool,
     #[comptime] q_strides: Vec<usize>, #[comptime] k_strides: Vec<usize>, #[comptime] v_strides: Vec<usize>,
 ) {
     let lane=UNIT_POS_X as usize;
@@ -89,11 +89,19 @@ pub(super) fn flash<F: Float + RudaElement>(
     let kv_head=head/(heads/kv_heads) as usize;
     let mut end=key_count as usize;
     if comptime!(causal) {end=usize::min(end,query_base+64);}
-    if comptime!(asynchronous) {
-        load_keys(keys,&mut ks,unit,batch,kv_head,0usize,key_count,width,k_strides.clone());
-        ready.as_ref().unwrap().commit_copy_async();
+    let blocks=(end+63)/64;
+    let mut start_block=0usize;
+    if comptime!(sliding) {
+        let w=window as usize;
+        if query_base+1>w {start_block=(query_base+1-w)/64;}
     }
-    for block in 0usize..((end+63)/64) {
+    if comptime!(asynchronous) {
+        if start_block<blocks {
+            load_keys(keys,&mut ks,unit,batch,kv_head,start_block*64,key_count,width,k_strides.clone());
+            ready.as_ref().unwrap().commit_copy_async();
+        }
+    }
+    for block in start_block..blocks {
         let key_base=block*64;
         if comptime!(asynchronous) {
             ready.as_ref().unwrap().arrive_and_wait();
@@ -140,7 +148,11 @@ pub(super) fn flash<F: Float + RudaElement>(
                     let column=key_base+tile*8+(lane%4)*2+j;
                     let mut value=f32::cast_from(f32::NEG_INFINITY);
                     if position<queries as usize && column<key_count as usize {
-                        if !comptime!(causal) || column<=position {
+                        let mut allowed=!comptime!(causal) || column<=position;
+                        if comptime!(sliding) {
+                            allowed=allowed && column+window as usize>position;
+                        }
+                        if allowed {
                             value=pair[j]*scale;
                             if comptime!(mask_kind!=0) {
                                 let mut remaining=((batch*heads as usize+head)*queries as usize+position)*key_count as usize+column;

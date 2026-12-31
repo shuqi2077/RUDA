@@ -1520,6 +1520,24 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     .def("close",&QwenGraphBridge::close,pybind11::call_guard<pybind11::gil_scoped_release>())
     .def("synchronize",&QwenGraphBridge::synchronize,pybind11::call_guard<pybind11::gil_scoped_release>())
     .def_property_readonly("kernel_count",&QwenGraphBridge::kernel_count);
+  m.attr("dash_moe_graph_api_version")=1;
+  m.def("initialize_dash_moe_graph",[](uintptr_t graph){
+    TORCH_CHECK(allocate_native && graph && !dash_moe_graph_native,"invalid or repeated DASH MoE graph initialization");
+    dash_moe_graph_native=reinterpret_cast<DashMoeGraphCommand>(graph);
+  });
+  pybind11::class_<DashMoeGraphBridge,std::shared_ptr<DashMoeGraphBridge>>(m,"NativeDashMoeGraph")
+    .def(pybind11::init<const std::vector<at::Tensor>&,const std::vector<uint64_t>&,const std::vector<float>&>(),
+      pybind11::call_guard<pybind11::gil_scoped_release>())
+    .def("load_prefill_slot",&DashMoeGraphBridge::load_prefill_slot,
+      pybind11::arg("batch_slot"),pybind11::arg("prefill_len"),pybind11::arg("cache_tensors"),
+      pybind11::call_guard<pybind11::gil_scoped_release>())
+    .def("generate",&DashMoeGraphBridge::generate,
+      pybind11::arg("u64_params"),pybind11::arg("i32_inputs"),
+      pybind11::call_guard<pybind11::gil_scoped_release>())
+    .def("close",&DashMoeGraphBridge::close,pybind11::call_guard<pybind11::gil_scoped_release>())
+    .def("synchronize",&DashMoeGraphBridge::synchronize,pybind11::call_guard<pybind11::gil_scoped_release>())
+    .def_property_readonly("kernel_count",&DashMoeGraphBridge::kernel_count)
+    .def_property_readonly("batch_size",&DashMoeGraphBridge::batch_size);
   m.def("addmm", addmm);
   m.def("layer_norm", layer_norm);
   m.def("rms_norm", rms_norm);

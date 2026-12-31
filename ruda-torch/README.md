@@ -99,6 +99,21 @@ print((x + x).cpu())
 
 Import registers `torch.ruda` and the device. Another PrivateUse1 backend cannot already be registered in the same process. RUDA tensors are distinct from `torch.cuda` tensors; use the `ruda` device explicitly. Unsupported operators raise an error rather than silently executing through a generic CPU fallback.
 
+### Opt-in `torch.cuda` redirection (`transfer_to_ruda`)
+
+For third-party scripts and `trust_remote_code` Hugging Face models that hardcode `.cuda()`, `device="cuda"`, `torch.autocast("cuda")`, or `torch.cuda.*` runtime queries (such as [`baidu/Unlimited-OCR-2`](python/examples/unlimited_ocr_infer.py)), activate the reversible Python compatibility shim explicitly:
+
+```python
+import torch
+import ruda_torch
+
+ruda_torch.transfer_to_ruda()  # or: import ruda_torch.contrib.transfer_to_ruda
+```
+
+Set `RUDA_TORCH_TRANSFER_CUDA=1` before importing `ruda_torch` to enable redirection automatically, or scope it with `with ruda_torch.cuda_compat():` and revert with `ruda_torch.restore_cuda()`. By default `tensor.is_cuda` remains `False` on `ruda` storage so Python guards do not dispatch into precompiled CUDA-only C++ extensions (`flash_attn`, `xformers`); pass `enable_triton=True` to route Triton branches through `ruda_triton`.
+
+For `trust_remote_code` MoE/VLM models, call `ruda_torch.optimize_transformers_inference(model)` (ideally before `.cuda()` / `.to("ruda:0")` so MoE banks are packed once on CPU and transferred contiguously) to pack `ModuleList` SwiGLU experts into zero-sync `grouped_gemm` banks (zero extra VRAM via parameter view rebinding), fuse custom `RMSNorm` / Gemma `RMSNorm` / `SwiGLU` / `RoPE` modules, enable $O(1)$ sparse KV-gather decoding for DASH layers, and pre-allocate chunked `DynamicCache` KV buffers.
+
 ## Native operators
 
 - Matrix operations including `mm`, `bmm` and `addmm` use ruBLAS or the selected scalar GPU path. `RUDA_TORCH_MATMUL` accepts `auto` (default), `rublas` or `scalar`. Eligible CUDA FP16/BF16 GEMM/BMM uses ordered tiled Tensor Core kernels with FP32 accumulation. Tile selection is cached separately by input/output dtype, shape and layout; a new key can incur substantial first-call compilation and tuning work. See the [ruBLAS dispatch requirements](../docs/en/libraries/rublas.md#tensor-matrix-multiplication).

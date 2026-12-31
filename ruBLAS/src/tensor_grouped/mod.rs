@@ -94,6 +94,21 @@ pub fn grouped_matmul_nt_with_strategy<R: Runtime>(
             return Err(GroupedMatmulError("grouped matmul exceeds U32 indexing"));
         }
     }
+    if strategy == GroupedStrategy::Auto && m > 0 && m <= 32 && kernel::warp_grouped_supported(&input, m, n) {
+        let output = empty_device_contiguous_dtype(
+            input.client.clone(),
+            input.device.clone(),
+            Shape::from([m, n]),
+            input.dtype,
+        );
+        let input = into_contiguous(input);
+        let weights = into_contiguous(weights);
+        let row_experts = into_contiguous(row_experts);
+        let (task, count, args, origin) =
+            kernel::prepare_warp_grouped_nt(&input, &weights, &row_experts, &output, e, n, k, m).into_parts();
+        origin.launch(task, count, args);
+        return Ok(output);
+    }
     if strategy != GroupedStrategy::Scalar {
         let supported = regroup::supported(&input, e, n);
         if supported {
@@ -113,6 +128,12 @@ pub fn grouped_matmul_nt_with_strategy<R: Runtime>(
         let input = into_contiguous(input);
         let weights = into_contiguous(weights);
         let row_experts = into_contiguous(row_experts);
+        if strategy == GroupedStrategy::Auto && kernel::warp_grouped_supported(&input, m, n) {
+            let (task, count, args, origin) =
+                kernel::prepare_warp_grouped_nt(&input, &weights, &row_experts, &output, e, n, k, m).into_parts();
+            origin.launch(task, count, args);
+            return Ok(output);
+        }
         let dim = RudaDim::new(input.client.properties(), m * n);
         kernel::grouped_nt::launch::<R>(
             &input.client,

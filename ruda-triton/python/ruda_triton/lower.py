@@ -55,6 +55,7 @@ class Val:
     slots: list | None = None
     uniform: dict | None = None
     gen: Callable | None = None
+    block_ptr: tuple | None = None
 
     @property
     def is_tensor(self) -> bool:
@@ -617,9 +618,97 @@ class Lowering:
 
         self.bind(op, [self.elementwise(ty, [ptr, off], fn)])
 
+    def op_tt_make_tensor_ptr(self, op: Op):
+        (out_ty,) = op.result_types()
+        rank = len(out_ty.block_shape)
+        ops = [self.get(n) for n in op.operands]
+        e = self.e
+        base = ops[0].scalar
+        shapes = tuple(e.cast(ops[1 + i].scalar, "i64") for i in range(rank))
+        strides = tuple(e.cast(ops[1 + rank + i].scalar, "i64") for i in range(rank))
+        offsets = tuple(e.cast(ops[1 + 2 * rank + i].scalar, "i32") for i in range(rank))
+        self.bind(op, [Val(out_ty, block_ptr=(base, shapes, strides, offsets))])
+
+    def op_tt_advance(self, op: Op):
+        (out_ty,) = op.result_types()
+        ptr = self.get(op.operands[0])
+        deltas = [self.get(n).scalar for n in op.operands[1:]]
+        base, shapes, strides, offsets = ptr.block_ptr
+        e = self.e
+        new_offsets = tuple(
+            e.bin("add", off, e.cast(delta, "i32"))
+            for off, delta in zip(offsets, deltas)
+        )
+        self.bind(op, [Val(out_ty, block_ptr=(base, shapes, strides, new_offsets))])
+
+    @staticmethod
+    def _parse_boundary_check(body: str) -> tuple[int, ...]:
+        import re
+        m = re.search(r"\bboundaryCheck\s*=\s*array<i32:\s*([^>]+)>", body)
+        if not m:
+            return ()
+        return tuple(int(x.strip()) for x in m.group(1).split(",") if x.strip())
+
+    def _block_ptr_address_and_cond(self, ptr: Val, checked_dims: tuple[int, ...], s: int) -> tuple[dict, dict]:
+        e = self.e
+        shape = ptr.ty.block_shape
+        numel = math.prod(shape)
+        elem_size = BYTES[ptr.ty.pointee]
+        base, shapes, strides, offsets = ptr.block_ptr
+        idx = self.safe_index(numel, s)
+        local_coords = self.coords(idx, shape)
+        cond = e.valid(numel, s)
+        elem_offset = None
+        for axis, (loc, off, dim_len, st) in enumerate(zip(local_coords, offsets, shapes, strides)):
+            coord32 = e.bin("add", off, loc)
+            coord64 = e.cast(coord32, "i64")
+            if axis in checked_dims:
+                in_axis = e.bin(
+                    "and",
+                    e.cmp("ge", coord64, const(0, "i64")),
+                    e.cmp("lt", coord64, dim_len),
+                )
+                cond = in_axis if ("c" in cond and cond["c"] == "1") else e.bin("and", cond, in_axis)
+            term = e.bin("mul", coord64, st)
+            elem_offset = term if elem_offset is None else e.bin("add", elem_offset, term)
+        if elem_offset is None:
+            elem_offset = const(0, "i64")
+        if e.gx:
+            addr = e.local(e.ty_of(base))
+            e.emit({"k": "ptradd", "out": addr["l"], "p": base, "o": elem_offset, "scale": elem_size})
+        else:
+            byte_off = elem_offset if elem_size == 1 else e.bin("mul", elem_offset, const(elem_size, "i64"))
+            addr = e.bin("add", base, e.bitcast(byte_off, "u64"))
+        return addr, cond
+
     def op_tt_load(self, op: Op):
         names = op.operands
         ptr = self.get(names[0])
+        if ptr.ty.is_block_ptr:
+            out_ty = Type(ptr.ty.block_shape, ptr.ty.pointee)
+            elem = out_ty.elem
+            e = self.e
+            checked = self._parse_boundary_check(op.body)
+            pad_attr = (op.attr("padding") or "").strip()
+            pad_nan = ("NAN" in pad_attr.upper() or pad_attr == "2") and elem in FLOATS
+            pad_const = const(float("nan") if pad_nan else 0, elem)
+
+            def load_block(p):
+                out = e.local(elem)
+                e.emit({"k": "ld", "out": out["l"], "ptr": p})
+                return out
+
+            def per_block_slot(s):
+                addr, cond = self._block_ptr_address_and_cond(ptr, checked, s)
+                if "c" in cond and cond["c"] == "1":
+                    return load_block(addr)
+                out = e.local(elem)
+                e.mov(out, pad_const)
+                e.if_(cond, lambda: e.emit({"k": "ld", "out": out["l"], "ptr": addr}))
+                return out
+
+            self.bind(op, [self.make(out_ty, per_block_slot)])
+            return
         mask = self.get(names[1]) if len(names) > 1 else None
         other = self.get(names[2]) if len(names) > 2 else None
         out_ty = ptr.ty.with_elem(ptr.ty.pointee)
@@ -653,6 +742,14 @@ class Lowering:
     def op_tt_store(self, op: Op):
         names = op.operands
         ptr, val = self.get(names[0]), self.get(names[1])
+        if ptr.ty.is_block_ptr:
+            e = self.e
+            checked = self._parse_boundary_check(op.body)
+            numel = math.prod(ptr.ty.block_shape)
+            for s in range(e.slots_for(numel)):
+                addr, cond = self._block_ptr_address_and_cond(ptr, checked, s)
+                e.if_(cond, lambda s=s, addr=addr: e.emit({"k": "st", "ptr": addr, "val": self.slot(val, s)}))
+            return
         mask = self.get(names[2]) if len(names) > 2 else None
         e = self.e
         if not ptr.is_tensor:
@@ -1154,6 +1251,49 @@ class Lowering:
         self.bind(op, results)
 
     # Control flow ------------------------------------------------------------------------
+    def _fresh_val(self, ty: Type) -> Val:
+        e = self.e
+        if ty.is_block_ptr:
+            rank = len(ty.block_shape)
+            return Val(ty, block_ptr=(
+                e.local("u64"),
+                tuple(e.local("i64") for _ in range(rank)),
+                tuple(e.local("i64") for _ in range(rank)),
+                tuple(e.local("i32") for _ in range(rank)),
+            ))
+        if ty.is_tensor:
+            return Val(ty, slots=[e.local(simt_type(ty)) for _ in range(self.nslots(ty))])
+        return Val(ty, scalar=e.local(simt_type(ty)))
+
+    def _copy_val(self, v: Val) -> Val:
+        e = self.e
+        v = self.materialize(v)
+        if v.ty.is_block_ptr:
+            base, shapes, strides, offsets = v.block_ptr
+            return Val(v.ty, block_ptr=(
+                e.copy(base),
+                tuple(e.copy(x) for x in shapes),
+                tuple(e.copy(x) for x in strides),
+                tuple(e.copy(x) for x in offsets),
+            ))
+        if v.is_tensor:
+            return Val(v.ty, slots=[e.copy(self.slot(v, s)) for s in range(self.nslots(v.ty))])
+        return Val(v.ty, scalar=e.copy(v.scalar))
+
+    def _assign_val(self, dst: Val, src: Val):
+        e = self.e
+        if dst.ty.is_block_ptr:
+            db, dsh, dst_st, dof = dst.block_ptr
+            sb, ssh, sst, sof = src.block_ptr
+            e.mov(db, sb)
+            for d_reg, s_reg in zip((*dsh, *dst_st, *dof), (*ssh, *sst, *sof)):
+                e.mov(d_reg, s_reg)
+        elif dst.is_tensor:
+            for s, d in enumerate(dst.slots):
+                e.mov(d, self.slot(src, s))
+        else:
+            e.mov(dst.scalar, src.scalar)
+
     def op_scf_while(self, op: Op):
         import re
         m = re.match(r"\((.*)\)", op.body.strip())
@@ -1161,25 +1301,13 @@ class Lowering:
         out_tys = op.result_types()
         e = self.e
 
-        def fresh(ty: Type) -> Val:
-            if ty.is_tensor:
-                return Val(ty, slots=[e.local(simt_type(ty)) for _ in range(self.nslots(ty))])
-            return Val(ty, scalar=e.local(simt_type(ty)))
-
-        def assign(dst: Val, src: Val):
-            if dst.is_tensor:
-                for s, d in enumerate(dst.slots):
-                    e.mov(d, self.slot(src, s))
-            else:
-                e.mov(dst.scalar, src.scalar)
-
         carriers = []
         for _, init in pairs:
             v = self.get(init)
-            c = fresh(v.ty)
-            assign(c, v)
+            c = self._fresh_val(v.ty)
+            self._assign_val(c, v)
             carriers.append(c)
-        results = [fresh(ty) for ty in out_tys]
+        results = [self._fresh_val(ty) for ty in out_tys]
         before, after = op.regions[0], op.regions[1]
         e.block()
         self.new_bb()
@@ -1189,16 +1317,14 @@ class Lowering:
             self.env[name] = c
         cond_vals = self.block(before) or []
         cond, vals = cond_vals[0], cond_vals[1:]
-        snapshot = [Val(v.ty, slots=[e.copy(self.slot(v, s)) for s in range(self.nslots(v.ty))]) if v.is_tensor
-                    else Val(v.ty, scalar=e.copy(v.scalar)) for v in vals]
+        snapshot = [self._copy_val(v) for v in vals]
         for r, v in zip(results, snapshot):
-            assign(r, v)
+            self._assign_val(r, v)
         e.if_(e.un("not", cond.scalar), lambda: e.emit({"k": "brk"}))
         yielded = self.block(after, snapshot) or []
-        temps = [Val(y.ty, slots=[e.copy(self.slot(y, s)) for s in range(self.nslots(y.ty))]) if y.is_tensor
-                 else Val(y.ty, scalar=e.copy(y.scalar)) for y in yielded]
+        temps = [self._copy_val(y) for y in yielded]
         for c, t in zip(carriers, temps):
-            assign(c, t)
+            self._assign_val(c, t)
         e.emit({"k": "loop", "body": e.end()})
         self.new_bb()
         for name in op.results:
@@ -1214,21 +1340,17 @@ class Lowering:
         iv_ty = parse_type(op.tail.strip()) if op.tail else Type(None, "i32")
         pairs = [tuple(x.strip() for x in p.split("=")) for p in split_top(iters)] if iters else []
         e = self.e
-        carriers = []
-        for _, init in pairs:
-            v = self.materialize(self.get(init))
-            if v.is_tensor:
-                cs = [e.copy(x) for x in v.slots]
-                carriers.append(Val(v.ty, slots=cs))
-            else:
-                carriers.append(Val(v.ty, scalar=e.copy(v.scalar)))
+        carriers = [self._copy_val(self.get(init)) for _, init in pairs]
         iv = e.copy(self.get(lb).scalar)
         ubv, stepv = self.get(ub).scalar, self.get(step).scalar
         e.block()
         done = e.cmp("ge", iv, ubv)
         e.if_(done, lambda: e.emit({"k": "brk"}))
         self.env[iv_name] = Val(iv_ty, scalar=iv)
-        args = [Val(c.ty, slots=list(c.slots) if c.is_tensor else None, scalar=c.scalar) for c in carriers]
+        args = [
+            Val(c.ty, slots=list(c.slots) if c.is_tensor else None, scalar=c.scalar, block_ptr=c.block_ptr)
+            for c in carriers
+        ]
         for (name, _), a in zip(pairs, args):
             self.env[name] = a
         self.new_bb()
@@ -1238,16 +1360,9 @@ class Lowering:
         self.new_bb()
         for name in op.results:
             self.rank[name] = self.unmovable_rank()
-        temps = []
-        for c, y in zip(carriers, yielded):
-            if c.is_tensor:
-                temps.append([e.copy(self.slot(y, s)) for s in range(len(c.slots))])
-            else:
-                temps.append([e.copy(y.scalar)])
+        temps = [self._copy_val(y) for y in yielded]
         for c, t in zip(carriers, temps):
-            dst = c.slots if c.is_tensor else [c.scalar]
-            for d, x in zip(dst, t):
-                e.mov(d, x)
+            self._assign_val(c, t)
         e.mov(iv, e.bin("add", iv, stepv))
         body = e.end()
         e.emit({"k": "loop", "body": body})
@@ -1260,23 +1375,14 @@ class Lowering:
         if "->" in op.body:
             text = op.body.split("->", 1)[1].strip().strip("()")
             out_tys = [parse_type(t) for t in split_top(text)]
-        outs = []
-        for ty in out_tys:
-            if ty.is_tensor:
-                outs.append(Val(ty, slots=[e.local(simt_type(ty)) for _ in range(self.nslots(ty))]))
-            else:
-                outs.append(Val(ty, scalar=e.local(simt_type(ty))))
+        outs = [self._fresh_val(ty) for ty in out_tys]
 
         def arm(region):
             def run():
                 self.new_bb()
                 ys = self.block(region) or []
                 for o, y in zip(outs, ys):
-                    if o.is_tensor:
-                        for s, d in enumerate(o.slots):
-                            e.mov(d, self.slot(y, s))
-                    else:
-                        e.mov(o.scalar, y.scalar)
+                    self._assign_val(o, y)
             return run
 
         e.if_(cond, arm(op.regions[0]), arm(op.regions[1]) if len(op.regions) > 1 else None)

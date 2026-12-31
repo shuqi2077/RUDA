@@ -237,22 +237,24 @@ pub(super) fn allocate(bytes: usize) -> (Allocation, u64) {
         } else {
             (&MEDIUM, MEDIUM_SLAB_BYTES)
         };
-        return pool.with(|slots| {
-            let mut slots = slots.borrow_mut();
+        return pool.with(|slots_cell| {
             let span = physical.div_ceil(ALIGNMENT) * ALIGNMENT;
-            let pos = slots
-                .iter()
-                .position(|s| s.device == device && s.stream == stream);
-            let needs_new = match pos {
-                Some(idx) => slots[idx].next + span > slots[idx].capacity,
-                None => true,
+            let needs_new = {
+                let slots = slots_cell.borrow();
+                match slots
+                    .iter()
+                    .position(|s| s.device == device && s.stream == stream)
+                {
+                    Some(idx) => slots[idx].next + span > slots[idx].capacity,
+                    None => true,
+                }
             };
-            let idx = if needs_new {
+            let created = if needs_new {
                 let c = client_for(device);
                 let (handle, address, pin) = raw_alloc_with_retry(&c, device, capacity);
                 dev_ledger.add_reserved(capacity);
                 let reservation = Arc::new(SlabReservation { device, capacity });
-                let new_slab = Slab {
+                Some(Slab {
                     handle,
                     address,
                     pin,
@@ -261,7 +263,15 @@ pub(super) fn allocate(bytes: usize) -> (Allocation, u64) {
                     capacity,
                     device,
                     stream,
-                };
+                })
+            } else {
+                None
+            };
+            let mut slots = slots_cell.borrow_mut();
+            let pos = slots
+                .iter()
+                .position(|s| s.device == device && s.stream == stream);
+            let idx = if let Some(new_slab) = created {
                 if let Some(existing) = pos {
                     slots[existing] = new_slab;
                     existing
@@ -444,6 +454,10 @@ pub(super) fn empty_cache(device_filter: Option<usize>) -> u64 {
             dev_ledger.sub_reserved(bytes);
             released_total += bytes as u64;
         }
+        drop(drained);
+        let c = client_for(dev);
+        c.memory_cleanup();
+        sync(&c);
     }
     released_total
 }

@@ -97,13 +97,56 @@ impl CudaContext {
             ptx_cache: {
                 use ruda::runtime::config::RuntimeConfig;
                 let config = ruda::runtime::config::RudaRuntimeConfig::get();
-                if let Some(cache) = &config.compilation.cache
-                    && !artifacts.enabled()
-                {
-                    let root = cache.root();
+                let disabled_by_env = std::env::var("RUDA_PTX_CACHE")
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"));
+                if !artifacts.enabled() && !disabled_by_env {
+                    let root = std::env::var_os("RUDA_PTX_CACHE_DIR")
+                        .filter(|v| !v.is_empty())
+                        .map(std::path::PathBuf::from)
+                        .or_else(|| config.compilation.cache.as_ref().map(|c| c.root()))
+                        .or_else(|| {
+                            std::env::var_os("XDG_CACHE_HOME")
+                                .filter(|v| !v.is_empty())
+                                .map(|v| std::path::PathBuf::from(v).join("ruda"))
+                        })
+                        .or_else(|| {
+                            std::env::var_os("HOME")
+                                .filter(|v| !v.is_empty())
+                                .map(|v| std::path::PathBuf::from(v).join(".cache").join("ruda"))
+                        })
+                        .or_else(|| {
+                            std::env::var_os("LOCALAPPDATA")
+                                .or_else(|| std::env::var_os("USERPROFILE"))
+                                .filter(|v| !v.is_empty())
+                                .map(|v| std::path::PathBuf::from(v).join(".cache").join("ruda"))
+                        })
+                        .unwrap_or_else(|| std::env::temp_dir().join("ruda-cache"));
+                    let backend_tag = match backend {
+                        #[cfg(feature = "direct-ptx")]
+                        crate::compiler_backend::CompilerBackend::DirectPtx { version } => {
+                            format!("direct-ptx-{}.{}-sm{}", version.0, version.1, arch.version)
+                        }
+                        crate::compiler_backend::CompilerBackend::Nvrtc => {
+                            format!("nvrtc-sm{}", arch.version)
+                        }
+                    };
+                    let fp_hash = ruda_core::hash::StableHasher::hash_one(&(
+                        &properties.identity.fingerprint,
+                        &backend_tag,
+                    ));
+                    let cache_name = format!("ptx-sm{}-{:016x}", arch.version, fp_hash as u64);
+                    let cache_version = format!(
+                        "{}-{:032x}",
+                        env!("CARGO_PKG_VERSION"),
+                        ruda::runtime::compiler::build_id_hash()
+                    );
                     Some(CompilationCache::new(
                         "ptx",
-                        CacheOption::default().name(properties.identity.fingerprint.clone()).root(root),
+                        CacheOption::default()
+                            .name(cache_name)
+                            .version(cache_version)
+                            .root(root),
                     ))
                 } else {
                     None

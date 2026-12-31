@@ -235,3 +235,48 @@ def test_argmax_multi_operand_reduce():
     out = torch.empty(1, device=DEV, dtype=torch.int32)
     argmax_kernel[(1, )](x, out, B=1024)
     assert out.item() == x.argmax().item()
+
+
+@triton.jit
+def block_ptr_tiled_copy_kernel(
+    in_ptr,
+    out_ptr,
+    M,
+    N,
+    stride_m,
+    stride_n,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    p_in = tl.make_block_ptr(
+        base=in_ptr,
+        shape=(M, N),
+        strides=(stride_m, stride_n),
+        offsets=(pid_m * BM, 0),
+        block_shape=(BM, BN),
+        order=(1, 0),
+    )
+    p_out = tl.make_block_ptr(
+        base=out_ptr,
+        shape=(M, N),
+        strides=(stride_m, stride_n),
+        offsets=(pid_m * BM, 0),
+        block_shape=(BM, BN),
+        order=(1, 0),
+    )
+    for _ in range(0, N, BN):
+        tile = tl.load(p_in, boundary_check=(0, 1))
+        tl.store(p_out, tile * 2.0, boundary_check=(0, 1))
+        p_in = tl.advance(p_in, (0, BN))
+        p_out = tl.advance(p_out, (0, BN))
+
+
+def test_block_ptr_make_advance_and_boundary_check():
+    M, N = 37, 91
+    x = torch.randn(M, N, device=DEV, dtype=torch.float32)
+    out = torch.full_like(x, -1.0)
+    block_ptr_tiled_copy_kernel[(triton.cdiv(M, 16),)](
+        x, out, M, N, x.stride(0), x.stride(1), BM=16, BN=32
+    )
+    torch.testing.assert_close(out, x * 2.0, rtol=1e-5, atol=1e-5)

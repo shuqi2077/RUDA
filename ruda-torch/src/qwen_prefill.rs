@@ -4,9 +4,9 @@ use super::*;
 pub(super) fn flash<F: Float + RudaElement>(
     query: &Array<F>, keys: &Array<F>, values: &Array<F>, output: &mut Array<F>,
     mask: &Tensor<f32>, stats: &mut Array<f32>,
-    queries: u32, key_count: u32, heads: u32, kv_heads: u32, scale: f32,
+    queries: u32, key_count: u32, heads: u32, kv_heads: u32, scale: f32, window: u32,
     #[comptime] width: usize, #[comptime] query_block: usize, #[comptime] causal: bool,
-    #[comptime] mask_kind: u32,
+    #[comptime] mask_kind: u32, #[comptime] sliding: bool,
 ) {
     let lane = UNIT_POS_X as usize;
     let warp = UNIT_POS_Y as usize;
@@ -18,8 +18,7 @@ pub(super) fn flash<F: Float + RudaElement>(
     let qstride = comptime!(width + 8);
     let temporary_stride = comptime!(usize::max(width + 8,72));
     let mut query_stage = SharedMemory::<F>::new_aligned(query_block * qstride,32usize);
-    let mut key_stage = SharedMemory::<F>::new_aligned(64 * qstride,32usize);
-    let mut value_stage = SharedMemory::<F>::new_aligned(64 * qstride,32usize);
+    let mut kv_stage = SharedMemory::<F>::new_aligned(64 * qstride,32usize);
     let mut probability = SharedMemory::<F>::new_aligned(query_block * 72usize,32usize);
     let mut temporary = SharedMemory::<f32>::new_aligned(query_block * temporary_stride,32usize);
     let mut row_scale = SharedMemory::<f32>::new(query_block);
@@ -56,7 +55,12 @@ pub(super) fn flash<F: Float + RudaElement>(
     let mut end = key_count as usize;
     if comptime!(causal) { end = usize::min(end,query_base + query_block); }
     let blocks = (end + 63) / 64;
-    for block in 0usize..blocks {
+    let mut start_block = 0usize;
+    if comptime!(sliding) {
+        let w = window as usize;
+        if query_base + 1 > w { start_block = (query_base + 1 - w) / 64; }
+    }
+    for block in start_block..blocks {
         let key_base = block * 64;
         #[unroll] for i in 0usize..((64 * width + threads - 1) / threads) {
             let t = unit + i * threads;
@@ -64,13 +68,11 @@ pub(super) fn flash<F: Float + RudaElement>(
                 let row = t / width;
                 let column = t % width;
                 let mut key = F::cast_from(0.0f32);
-                let mut value = F::cast_from(0.0f32);
                 if key_base + row < key_count as usize {
                     let source = ((batch * kv_heads as usize + kv_head) * key_count as usize + key_base + row) * width + column;
-                    key = keys[source]; value = values[source];
+                    key = keys[source];
                 }
-                key_stage[row * qstride + column] = key;
-                value_stage[row * qstride + column] = value;
+                kv_stage[row * qstride + column] = key;
             }
         }
         sync_ruda();
@@ -79,7 +81,7 @@ pub(super) fn flash<F: Float + RudaElement>(
                 cmma::MatrixLayout::Undefined,0.0f32);
             #[unroll] for d in 0usize..(width / 16) {
                 let key = cmma::Matrix::<F>::from_slice(cmma::MatrixIdent::B,16usize,16usize,16usize,
-                    cmma::MatrixLayout::ColMajor,&key_stage.slice(tile * 16 * qstride + d * 16,64 * qstride),qstride as u32);
+                    cmma::MatrixLayout::ColMajor,&kv_stage.slice(tile * 16 * qstride + d * 16,64 * qstride),qstride as u32);
                 cmma::execute::<F,F,f32,f32,_>(&qfragments[d],&key,&score,&score);
             }
             cmma::store(&mut temporary.slice_mut(tbegin + tile * 16,tbegin + 16 * temporary_stride),
@@ -95,7 +97,11 @@ pub(super) fn flash<F: Float + RudaElement>(
                 let column = lane % 8 + j * 8;
                 let mut score = f32::cast_from(f32::NEG_INFINITY);
                 if position < queries as usize && key_base + column < key_count as usize {
-                    if !comptime!(causal) || key_base + column <= position {
+                    let mut allowed = !comptime!(causal) || key_base + column <= position;
+                    if comptime!(sliding) {
+                        allowed = allowed && key_base + column + window as usize > position;
+                    }
+                    if allowed {
                         score = temporary[tbegin + row * temporary_stride + column] * scale;
                         if comptime!(mask_kind != 0) {
                             let mut remaining=(((batch * heads as usize + head) * queries as usize + position)
@@ -133,6 +139,19 @@ pub(super) fn flash<F: Float + RudaElement>(
             maximum[group].store(next);
             if lane % 8 == 0 { row_scale[warp * 16 + row] = previous_scale; }
         }
+        #[unroll] for i in 0usize..((64 * width + threads - 1) / threads) {
+            let t = unit + i * threads;
+            if t < 64 * width {
+                let row = t / width;
+                let column = t % width;
+                let mut value = F::cast_from(0.0f32);
+                if key_base + row < key_count as usize {
+                    let source = ((batch * kv_heads as usize + kv_head) * key_count as usize + key_base + row) * width + column;
+                    value = values[source];
+                }
+                kv_stage[row * qstride + column] = value;
+            }
+        }
         sync_ruda();
         #[unroll] for d in 0usize..(width / 16) {
             let product = cmma::Matrix::<f32>::from_value(cmma::MatrixIdent::Accumulator,16usize,16usize,16usize,
@@ -141,7 +160,7 @@ pub(super) fn flash<F: Float + RudaElement>(
                 let left = cmma::Matrix::<F>::from_slice(cmma::MatrixIdent::A,16usize,16usize,16usize,
                     cmma::MatrixLayout::RowMajor,&probability.slice(pbegin + tile * 16,pbegin + 16 * 72),72u32);
                 let right = cmma::Matrix::<F>::from_slice(cmma::MatrixIdent::B,16usize,16usize,16usize,
-                    cmma::MatrixLayout::RowMajor,&value_stage.slice(tile * 16 * qstride + d * 16,64 * qstride),qstride as u32);
+                    cmma::MatrixLayout::RowMajor,&kv_stage.slice(tile * 16 * qstride + d * 16,64 * qstride),qstride as u32);
                 cmma::execute::<F,F,f32,f32,_>(&left,&right,&product,&product);
             }
             cmma::store(&mut temporary.slice_mut(tbegin + d * 16,tbegin + 16 * temporary_stride),

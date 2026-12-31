@@ -18,6 +18,9 @@ pub extern "C" fn ruda_torch_attention_dropout_api_version() -> u32 { 1 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ruda_torch_flash_precision_api_version() -> u32 { 1 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn ruda_torch_dense_attention_window_api_version() -> u32 { 1 }
+
 pub(super) fn validate_dropout(vs: &[View], ints: &[i64], p: f32) -> u64 {
     assert_eq!(vs.len(),2);assert_eq!(ints.len(),7);assert!((0.0..=1.0).contains(&p));
     let output=&vs[1];packed(output);assert!(output.dtype<=2);assert_eq!(vs[0].dtype,output.dtype);
@@ -79,25 +82,33 @@ fn packed(view: &View) {
 pub unsafe extern "C" fn ruda_torch_dense_attention(op: u32, descriptors: *const Descriptor,
     count: usize, mask_kind: u32, causal: bool, scale: f32, dropout_p: f32,
     seed: u64, counter: u64, need_mask: bool) -> i32 {
-    unsafe { dispatch(op, descriptors, count, mask_kind, causal, scale, dropout_p, seed, counter, need_mask, None) }
+    unsafe { dispatch(op, descriptors, count, mask_kind, causal, 0, scale, dropout_p, seed, counter, need_mask, None) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ruda_torch_dense_attention_window(op: u32, descriptors: *const Descriptor,
+    count: usize, mask_kind: u32, causal: bool, window_size: u32, scale: f32, dropout_p: f32,
+    seed: u64, counter: u64, need_mask: bool) -> i32 {
+    unsafe { dispatch(op, descriptors, count, mask_kind, causal, window_size, scale, dropout_p, seed, counter, need_mask, None) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ruda_torch_indexed_dense_attention(op: u32, descriptors: *const Descriptor,
     count: usize, mask_kind: u32, causal: bool, scale: f32, dropout_p: f32,
     seed: u64, counter: u64, need_mask: bool, global_heads: i64, head_start: i64) -> i32 {
-    unsafe { dispatch(op, descriptors, count, mask_kind, causal, scale, dropout_p, seed, counter, need_mask,
+    unsafe { dispatch(op, descriptors, count, mask_kind, causal, 0, scale, dropout_p, seed, counter, need_mask,
         Some((global_heads, head_start))) }
 }
 
 unsafe fn dispatch(op: u32, descriptors: *const Descriptor, count: usize, mask_kind: u32,
-    causal: bool, scale: f32, dropout_p: f32, seed: u64, counter: u64, need_mask: bool,
+    causal: bool, window_size: u32, scale: f32, dropout_p: f32, seed: u64, counter: u64, need_mask: bool,
     head_partition: Option<(i64, i64)>) -> i32 {
     checked(|| {
         assert!(op <= 1 && mask_kind <= 2 && !descriptors.is_null());
         assert_eq!(count, if op == 0 { 6 } else { 10 });
         assert!(scale.is_finite() && (0.0..=1.0).contains(&dropout_p));
         assert!(!causal || mask_kind == 0);
+        assert!(window_size == 0 || (op == 0 && causal && mask_kind == 0 && dropout_p == 0.0));
         assert!(!need_mask || (op == 1 && mask_kind == 2));
         let ds = unsafe { crate::abi::slice(descriptors, count) };
         let xs: Vec<View> = ds.iter().map(|d| unsafe { crate::abi::view(d) }).collect();
@@ -135,7 +146,7 @@ unsafe fn dispatch(op: u32, descriptors: *const Descriptor, count: usize, mask_k
         let c = client();
         let packed_inputs=[q,k,v].iter().all(|x|x.contiguous());
         if !packed_inputs && op==0 && !flash && dropout_p==0.0 {
-            if let Some(prepared)=super::attention_prefill::prepare(&c,q,k,v,output,mask,stats,mask_kind,causal,scale) {
+            if let Some(prepared)=super::attention_prefill::prepare_windowed(&c,q,k,v,output,mask,stats,mask_kind,causal,window_size,scale) {
                 let (task,count,args,origin)=prepared.into_parts();origin.launch(task,count,args);
                 LAUNCHES.fetch_add(1,Ordering::Relaxed);finish_dispatch(&c);return;
             }
@@ -164,11 +175,12 @@ unsafe fn dispatch(op: u32, descriptors: *const Descriptor, count: usize, mask_k
                 return;
             }
             if !flash && dropout_p==0.0 {
-                if let Some(prepared)=super::attention_prefill::prepare(&c,q,k,v,output,mask,stats,mask_kind,causal,scale) {
+                if let Some(prepared)=super::attention_prefill::prepare_windowed(&c,q,k,v,output,mask,stats,mask_kind,causal,window_size,scale) {
                     let (task,count,args,origin)=prepared.into_parts();origin.launch(task,count,args);
                     LAUNCHES.fetch_add(1,Ordering::Relaxed);finish_dispatch(&c);return;
                 }
             }
+            assert_eq!(window_size, 0, "native windowed dense attention requires hardware FP16/BF16 Tensor Core prefill eligibility");
             assert!(scores <= u32::MAX as usize, "attention RNG/index range exceeds U32");
             if !flash && l == 1 && s >= 256 && mask_kind == 0 && !causal && dropout_p == 0.0 && rows > 0 && rows <= 256 {
                 let splits = 16usize;
