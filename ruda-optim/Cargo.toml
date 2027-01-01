@@ -133,7 +133,7 @@ version = "0.21.98"
 
 [dependencies.ruda-kernel]
 path = "../ruda-kernel"
-version = "0.1.62"
+version = "0.1.63"
 default-features = false
 optional = true
 features = [ "frontend",]
