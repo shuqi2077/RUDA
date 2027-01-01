@@ -150,7 +150,7 @@ features = [ "serde", "shared-bytes", "tensor-data", "id",]
 
 [dependencies.ruda-tensor]
 path = "../ruda-tensor"
-version = "0.21.99"
+version = "0.21.100"
 default-features = false
 features = [ "api",]
 
