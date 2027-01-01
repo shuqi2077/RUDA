@@ -45,7 +45,7 @@ features = [ "default",]
 
 [dependencies.ruda-fusion]
 path = "../../ruda-fusion"
-version = "0.21.99"
+version = "0.21.100"
 default-features = false
 features = [ "std", "tracing",]
 optional = true
