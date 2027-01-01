@@ -38,5 +38,5 @@ ruda-tensor-device = { version = "0.21.101", path = "../device", default-feature
 ruda-driver-cpu = { version = "0.4.0", path = "../../ruda-driver/cpu", optional = true }
 ruda-tensor-wgpu = { version = "0.21.100", path = "../wgpu", default-features = false, optional = true }
 ruda-tensor-rocm = { version = "0.21.100", path = "../rocm", default-features = false, optional = true }
-ruda-tensor-tch = { version = "0.21.104", path = "../tch", default-features = false, optional = true }
+ruda-tensor-tch = { version = "0.21.105", path = "../tch", default-features = false, optional = true }
 ruda-tensor-remote = { version = "0.21.74", path = "../remote", default-features = false, features = ["client"], optional = true }
