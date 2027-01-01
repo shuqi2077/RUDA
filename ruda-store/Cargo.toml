@@ -143,7 +143,7 @@ version = "0.21.84"
 [dependencies.ruda-tensor]
 default-features = false
 path = "../ruda-tensor"
-version = "0.21.100"
+version = "0.21.101"
 features = [ "api",]
 
 [dependencies.ruda-tensor-device]

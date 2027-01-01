@@ -33,7 +33,7 @@ path = "src/lib.rs"
 
 [dependencies.ruda-tensor]
 path = ".."
-version = "0.21.100"
+version = "0.21.101"
 default-features = false
 features = [ "std", "hip",]
 

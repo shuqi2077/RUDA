@@ -114,7 +114,7 @@ features = [ "std",]
 
 [dependencies.ruda-tensor]
 path = "../ruda-tensor"
-version = "0.21.100"
+version = "0.21.101"
 default-features = false
 features = [ "api-std",]
 optional = true
