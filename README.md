@@ -1,163 +1,180 @@
-# Ruda — Rust High-Performance Computing
+# Ruda — Full-Stack Rust GPU Computing & Native PyTorch Backend
 
 ![Rust](https://img.shields.io/badge/Rust-2024_Edition-orange?logo=rust&logoColor=white)
-[![License: ApacheNC-2.0](https://img.shields.io/badge/License-ApacheNC--2.0-red.svg)](https://github.com/shuqi2077/RUDA/blob/main/LICENSE)
+[![Release](https://img.shields.io/github/v/release/shuqi2077/RUDA?color=brightgreen)](https://github.com/shuqi2077/RUDA/releases/tag/v0.4.0)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/shuqi2077/RUDA/blob/main/examples/notebooks/ruda_colab_quickstart.ipynb)
+[![License: Apache-2.0 (No-Claude)](https://img.shields.io/badge/License-Apache--2.0_(No--Claude)-blue.svg)](https://github.com/shuqi2077/RUDA/blob/main/LICENSE)
 ![Language](https://img.shields.io/github/languages/top/shuqi2077/RUDA)
-![Forks](https://img.shields.io/github/forks/shuqi2077/RUDA?style=flat)
-![Issues](https://img.shields.io/github/issues/shuqi2077/RUDA)
 ![Last commit](https://img.shields.io/github/last-commit/shuqi2077/RUDA?display_timestamp=committer)
 
-**[Website](https://shuqi2077.github.io/RUDA/) · [Documentation](https://shuqi2077.github.io/RUDA/en/docs/index/)**
+**[Website](https://shuqi2077.github.io/RUDA/) · [Documentation](https://shuqi2077.github.io/RUDA/en/docs/index/) · [Releases & Prebuilt Wheels](https://github.com/shuqi2077/RUDA/releases/tag/v0.4.0)**
 
 [Full-stack API index](docs/en/api-reference.md) · [Tensor recipes](docs/en/tensor-recipes.md) · [Backend composition](docs/en/backend-composition.md) · [Data and storage](docs/en/data-and-storage.md) · [中文文档](docs/zh/README.md)
 
 **English** | [简体中文](https://github.com/shuqi2077/RUDA/blob/main/docs/zh/project.md) | [日本語](https://github.com/shuqi2077/RUDA/blob/main/docs/ja/project.md) | [Deutsch](https://github.com/shuqi2077/RUDA/blob/main/docs/de/project.md) | [Русский](https://github.com/shuqi2077/RUDA/blob/main/docs/ru/project.md)
 
-Ruda is a Rust high-performance computing library, building a complete software stack from GPU kernels, compilers, and runtimes to mathematical computing, tensors, and models.
+**Ruda** is a full-stack Rust GPU computing ecosystem: write device kernels in Rust, compile directly to **NVIDIA PTX** (no `nvcc` required), **AMD HIP**, **WGPU/SPIR-V**, **Apple Metal**, **Host CPU**, or **Ascend CCE**, and run high-throughput domain libraries (`ruBLAS`, `ruDNN`, `ruFFT`, `ruSPARSE`, `ruSOLVER`, `ruCCL`, `ruLLM`) natively in Rust or inside PyTorch via `device="ruda:0"`.
 
-Ruda is building Rust compilation and execution paths targeting PTX, HIP, and custom ISAs, while retaining the CUDA C++ compilation path. Controlled low-level `unsafe` encapsulation, combined with Rust's type system, ownership, and borrowing at higher levels, balances low-level performance control with higher-level memory safety.
+---
 
-## Quick Start
+## Why RUDA?
 
-Requires Git, Rust/Cargo, a linker toolchain, an NVIDIA GPU and driver, and the CUDA Toolkit. See [environment setup](https://github.com/shuqi2077/RUDA/blob/main/docs/en/getting-started.md) for installation details.
+| Capability | What RUDA Ships Today |
+| --- | --- |
+| **Zero-`nvcc` Direct PTX Compiler** | Lowers Rust kernel IR straight to PTX 8.0+ — including **Hopper SM90 `wgmma`**, **Blackwell SM100 `tcgen05`** warp-specialized GEMM pipelines, FP8 MMA, async copy groups, exact U32/U64 constant div/rem, and persistent on-disk PTX caching — while retaining optional NVRTC C++ lowering. |
+| **Native PyTorch Backend (`ruda:0..N`)** | Registers a `torch.cuda`-free `PrivateUse1` backend (`ruda_torch`) with multi-GPU stream `CachingAllocator`, **4096-node `StaticGraph`** (`CudaGraph`-backed) with Two-Shot TP AllReduce, `ruda_torch.compile` (AOTAutograd/TorchDynamo), and 1-line `ruda_torch.transfer_to_ruda()` redirection for existing `.cuda()` scripts. |
+| **LLM Inference & FlashInfer Stack** | Native Rust Paged GQA/MLA attention, Split-KV warp-shuffle decode, sliding-window Flash prefill, bucketing Paged-KV Tensor-Parallel engine, DashMoE grouped FP8/BF16 GEMMs, INT2–INT8 GPTQ/GGUF & FP4/FP8 quantization, and `ruLLM` OpenAI-compatible serving (Qwen2 / Qwen3.5 / Qwen4 GGUF). |
+| **Differentiable Scientific Computing** | `ruSOLVER` (real/complex LU, Cholesky, Householder QR, SVD, sparse LU, distributed CG, analytic autograd pullbacks) and `ruINTEGRATE` (quadrature, RK45, stiff BDF1, event location), bridged to both Rust `ruda-autodiff` and `torch.linalg` / `torch.fft`. |
+| **Audited Safe-Rust Encapsulation** | Workspace-wide `unsafe_code = "forbid"` outside low-level driver/DSL crates, with overflow-checked strided byte spans, vector alignments, and backing-allocation validation across kernel launch boundaries. |
 
-### Use a published crate
+---
 
-```sh
-cargo add ruda --features cuda
+## At a Glance: Rust GPU Kernels & Native PyTorch
+
+**1. Write a portable GPU kernel in pure Rust (`#[ruda(launch)]` → Direct PTX / HIP / WGPU):**
+
+```rust
+use ruda::prelude::*;
+
+#[ruda(launch)]
+fn saxpy(a: f32, x: &Array<f32>, y: &Array<f32>, out: &mut Array<f32>) {
+    if ABSOLUTE_POS < out.len() {
+        out[ABSOLUTE_POS] = a * x[ABSOLUTE_POS] + y[ABSOLUTE_POS];
+    }
+}
 ```
 
-Add the [CUDA backend](https://crates.io/ruda-driver-cuda) to your application's `Cargo.toml`:
-
-```toml
-[dependencies]
-ruda-driver-cuda = { version = "0.1", features = ["direct-ptx"] }
-```
-
-The examples below run from a source checkout.
-
-### Clone
-
-```sh
-git clone https://github.com/shuqi2077/RUDA.git
-cd RUDA
-```
-
-### Run a GPU kernel
-
-Select the direct PTX compiler in your shell:
-
-```sh
-# Bash
-export RUDA_CUDA_COMPILER=ptx
-export RUDA_PTX_VERSION=8.0
-```
-
-```powershell
-# PowerShell
-$env:RUDA_CUDA_COMPILER = 'ptx'
-$env:RUDA_PTX_VERSION = '8.0'
-```
-
-Then build and run the example:
-
-```sh
-cargo run --release --locked -p ruda-driver-cuda --features direct-ptx --example ptx-runtime
-```
-
-The example runs FP32 addition on the GPU and prints `PASS` lines and compilation-cache counters. Select a [PTX version](https://github.com/shuqi2077/RUDA/blob/main/docs/en/ptx.md) supported by your GPU and driver.
-
-### Generate text with ruLLM
-
-Place a local Qwen3.5-0.8B model in `./models/qwen35`, or replace the path below with your model directory. Model files are not included; see [model setup](https://github.com/shuqi2077/RUDA/blob/main/docs/en/model-inference.md#prepare-a-local-model).
-
-```sh
-cargo run --release --locked -p ruda-llm --features nvidia-ptx --example qwen35_generate -- ./models/qwen35 "The capital of France is" 8 1
-```
-
-The example prints the generated text and token IDs. To use the CUDA C++ / NVRTC path instead, set `RUDA_CUDA_COMPILER` to `nvrtc` before running either example.
-
-### Use the native PyTorch backend
-
-`ruda-torch` registers the PyTorch device `ruda:0` on a single NVIDIA GPU. With PyTorch and setuptools installed and a C++20 compiler available, run from the repository root using the PTX environment settings above. On Windows, use an x64 MSVC developer shell.
-
-```sh
-cargo build --locked -p ruda-torch-native
-python -m pip install --no-build-isolation --no-deps -e ./ruda-torch/python
-```
-
-The default loader finds this debug build automatically. Set `RUDA_TORCH_LIBRARY` to the library path when using a release build or another location. The Rust library and C++ extension must both use **ABI 10**; rebuild them together.
+**2. Or run PyTorch models, `torch.compile`, and `.cuda()` scripts directly on `ruda:0`:**
 
 ```python
 import torch
 import ruda_torch
 
-x = torch.arange(4, dtype=torch.float32).to("ruda:0")
-print((x + x).cpu())
+# Native ruda:0 execution + AOTAutograd / StaticGraph compilation
+x = torch.randn(1024, 1024, device="ruda:0", dtype=torch.float16)
+w = torch.randn(1024, 1024, device="ruda:0", dtype=torch.float16)
+y = torch.mm(x, w)
+
+# Optional: transparently redirect unmodified `.cuda()` Hugging Face models to RUDA
+with ruda_torch.cuda_compat():
+    z = torch.randn(4, 4).cuda()  # allocated on ruda:0
 ```
 
-[v0.4.0](https://github.com/shuqi2077/RUDA/releases/tag/v0.4.0) provides Linux and Windows x86_64 wheels containing the Python package, C++ extension and Rust native library. Both require CPython 3.13; Linux uses PyTorch `2.10.0+cu126` (built on Ubuntu 24.04), Windows uses `2.13.0+cu130`. The wheel package version is `ruda-torch==0.4.0`. See [release installation](ruda-torch/README.md#release-wheels) for matching packages and commands. `ruda-torch-native` is a source-build component, not a crates.io package.
+---
 
-Linux/Colab users can use [precompiled bundles](ruda-torch/README.md#linuxcolab-precompiled-bundle) from GitHub Releases without compiling Rust or C++ locally. These are not pip wheels; use the matching source revision and the Python, PyTorch and glibc requirements recorded in the bundle manifest.
+## Quick Start
+
+### Option A: 60-Second Prebuilt `ruda-torch` Wheels (No Rust or C++ Build)
+
+[RUDA v0.4.0](https://github.com/shuqi2077/RUDA/releases/tag/v0.4.0) provides prebuilt **CPython 3.13** wheels bundling the Python package, C++ extension, and release-optimized Rust native library (**ABI 10**), or try it immediately in your browser via **[Open in Colab](https://colab.research.google.com/github/shuqi2077/RUDA/blob/main/examples/notebooks/ruda_colab_quickstart.ipynb)**:
+
+```sh
+# Linux x86_64 (Ubuntu 24.04, CPython 3.13, PyTorch 2.10.0+cu126)
+export RUDA_CUDA_COMPILER=ptx RUDA_PTX_VERSION=8.0
+python -m pip install 'torch==2.10.0+cu126' --index-url https://download.pytorch.org/whl/cu126
+python -m pip install https://github.com/shuqi2077/RUDA/releases/download/v0.4.0/ruda_torch-0.4.0-cp313-cp313-linux_x86_64.whl --no-deps
+```
+
+```powershell
+# Windows x86_64 (CPython 3.13, PyTorch 2.13.0+cu130)
+$env:RUDA_CUDA_COMPILER = 'ptx'; $env:RUDA_PTX_VERSION = '8.0'
+python -m pip install 'torch==2.13.0+cu130' --index-url https://download.pytorch.org/whl/cu130
+python -m pip install https://github.com/shuqi2077/RUDA/releases/download/v0.4.0/ruda_torch-0.4.0-cp313-cp313-win_amd64.whl --no-deps
+```
+
+See [release installation & SHA-256 verification](ruda-torch/README.md#release-wheels) and [Linux/Colab precompiled bundles](ruda-torch/README.md#linuxcolab-precompiled-bundle) for compatibility details.
+
+### Option B: Use Published Rust Crates
+
+```sh
+cargo add ruda --features cuda,direct-ptx
+```
+
+Or depend directly on the [CUDA driver backend](https://crates.io/crates/ruda-driver-cuda) in your `Cargo.toml`:
+
+```toml
+[dependencies]
+ruda = { version = "0.1", features = ["cuda", "direct-ptx"] }
+ruda-driver-cuda = { version = "0.4", features = ["direct-ptx"] }
+```
+
+### Option C: Build & Run from Source
+
+Requires Git, Rust/Cargo, a linker toolchain, and an NVIDIA GPU + driver (see [environment setup](https://github.com/shuqi2077/RUDA/blob/main/docs/en/getting-started.md)):
+
+```sh
+git clone https://github.com/shuqi2077/RUDA.git
+cd RUDA
+
+# Select the direct Rust -> PTX compiler (no nvcc needed; pick a PTX version your driver supports)
+export RUDA_CUDA_COMPILER=ptx
+export RUDA_PTX_VERSION=8.0   # PowerShell: $env:RUDA_CUDA_COMPILER='ptx'; $env:RUDA_PTX_VERSION='8.0'
+
+# 1. Run a Direct-PTX GPU kernel & inspect compilation-cache hits
+cargo run --release --locked -p ruda-driver-cuda --features direct-ptx --example ptx-runtime
+
+# 2. Local LLM generation with ruLLM (Qwen3.5 / Qwen4 GGUF; see docs/en/model-inference.md)
+cargo run --release --locked -p ruda-llm --features nvidia-ptx --example qwen35_generate -- ./models/qwen35 "The capital of France is" 8 1
+
+# 3. Build the native PyTorch backend from source against your local Python / PyTorch
+cargo build --release --locked -p ruda-torch-native
+python -m pip install --no-build-isolation --no-deps -e ./ruda-torch/python
+```
+
+---
+
+## Reproducible Benchmarks & PTX Verification
+
+All performance and codegen claims in RUDA are backed by reproducible in-tree suites and `ptxas` assembly checks:
+
+```sh
+# Export and inspect 24 Hopper (sm_90a) & Blackwell (sm_100a) async GEMM PTX kernels
+cargo run --locked -p ruDNN --example gemm-ptx-export --features ptx-export -- ./target/gemm-ptx
+
+# Host & device operator microbenchmarks (Top-K, integer GEMM, token sampling, attention)
+cargo run --release --locked -p ruPRIM-host --example topk_bench
+cargo run --release --locked -p rublas-host --example integer_matmul_bench
+cargo run --release --locked -p ruda-llm --example sampling_bench
+
+# Native PyTorch StaticGraph fusion, workspace-reuse & latency benchmark on GPU
+python ruda-torch/tools/validate_static_graph.py --build --benchmark --output ./target/static-graph-bench
+```
+
+---
 
 ## Stack Organization
 
-One repository, multiple crates with clearly defined responsibilities. From domain libraries to higher-level frameworks, the stack is organized in layers and developed together.
+One repository, multiple crates with clearly defined responsibilities across layers:
 
 | Layer | Components |
 | --- | --- |
 | Shared contracts | `ruda-core` |
-| Compilation and kernels | `ruda-compiler`, `ruda-kernel`, macro components |
-| Runtime and driver backends | `ruda`, `ruda-driver-cuda/cpu/wgpu/hip` |
+| Compilation and kernels | `ruda-compiler` (Direct PTX, C++/NVRTC, SPIR-V, MLIR, Ascend CCE), `ruda-kernel`, `ruda-triton` |
+| Runtime and driver backends | `ruda`, `ruda-driver-cuda`, `ruda-driver-hip`, `ruda-driver-wgpu`, `ruda-driver-cpu`, `ruda-driver-metal`, `ruda-driver-cann` |
 | Domain libraries | [ruBLAS](https://github.com/shuqi2077/RUDA/blob/main/docs/en/libraries/rublas.md), [ruDNN](https://github.com/shuqi2077/RUDA/blob/main/docs/en/libraries/rudnn.md), [ruPRIM](https://github.com/shuqi2077/RUDA/blob/main/docs/en/libraries/ruprim.md), [ruFFT](https://github.com/shuqi2077/RUDA/blob/main/docs/en/libraries/rufft.md), [ruRAND](https://github.com/shuqi2077/RUDA/blob/main/docs/en/libraries/rurand.md), [ruSPARSE](https://github.com/shuqi2077/RUDA/blob/main/docs/en/libraries/rusparse.md) |
-| Experimental numerical science | [ruSOLVER](https://github.com/shuqi2077/RUDA/blob/main/docs/en/libraries/rusolver.md), [ruINTEGRATE](https://github.com/shuqi2077/RUDA/blob/main/docs/en/libraries/ruintegrate.md) |
-| Collective communication | ruCCL, `ruda-communication` |
+| Numerical science | [ruSOLVER](https://github.com/shuqi2077/RUDA/blob/main/docs/en/libraries/rusolver.md), [ruINTEGRATE](https://github.com/shuqi2077/RUDA/blob/main/docs/en/libraries/ruintegrate.md) |
+| Collective communication | [ruCCL](https://github.com/shuqi2077/RUDA/blob/main/docs/en/libraries/ruccl.md), `ruda-communication` |
 | Tensors and frameworks | `ruda-tensor*`, `ruda-autodiff`, `ruda-fusion` |
-| PyTorch integration | `ruda-torch-native` (Rust), `ruda_torch` (Python) |
-| Models and data | `ruda-model`, `ruda-nn`, `ruda-optim`, `ruda-store`, `ruda-dataset` |
+| PyTorch integration | `ruda-torch-native` (Rust), `ruda_torch` (Python, multi-GPU `ruda:0..N`) |
+| Models, serving, and data | `ruLLM` (`ruda-llm`), `ruda-model`, `ruda-nn`, `ruda-optim`, `ruda-onnx`, `ruda-store`, `ruda-dataset` |
 
-## Native GPU Inference
+## Native GPU Inference & Training Capabilities
 
-- **Operators:** Native PyTorch matrix operations use ruBLAS. Storage-aware FP16/BF16 paths, fused last-axis LayerNorm/RMSNorm, and warp-parallel Softmax/reductions reduce intermediate tensors and separate kernel submissions.
-- **Scientific operations:** FP32/FP64 and complex GEMM, fused and grouped GEMM, real triangular solves, `torch.linalg` factorizations/solves, and the 1D/2D/nD `torch.fft` families use native GPU libraries. See the [scientific API contracts](docs/en/native-pytorch-api.md#scientific-operations) for dtype, driver, gradient and plan-lifetime restrictions.
-- **Paged GQA and MLA:** Public ruDNN kernels read physical KV pages directly for variable-length prefill/decode. `ruda_torch.PagedAttentionPlan` supports `splits=1..32`, FP32 partial-result merging and workspace reuse; the default is `splits=1`. Shared cache writes retain copy-on-write protection.
-- **MoE:** Grouped sigmoid routing and segmented expert matrix multiplication use device-side expert offsets. FP16/BF16 Tensor Core execution is opt-in; the existing expert entry point keeps the scalar GPU strategy by default. Fixed-selection router weights and expert projections also expose first-order training, with FP32 router-weight and expert-weight gradients; see the [ruDNN guide](docs/en/libraries/rudnn.md) and [grouped backward](docs/en/libraries/rublas.md).
-- **Streams and events:** `ruda_torch.Stream`, `Event` and `record_stream` integrate with the native runtime. Dispatch is synchronous by default; set `RUDA_TORCH_ASYNC=1` before the first native submission to opt in to asynchronous dispatch. Explicit synchronization and host readback still wait for completion.
-
-Floating-cache paged attention requires contiguous FP32/FP16/BF16 tensors of the same dtype on the same device and execution queue. Forward and first-order backward are available, without arbitrary external masks. PyTorch defaults to atomic history gradients; `backward_strategy="ordered"` selects the atomic-free path. Ordered history-row caching and physical-page compaction are opt-in. MLA/MoE are reusable components; complete model adapters must supply projections, positional encoding, routing parameters and cache ownership.
-
-[Packed quantization](docs/en/native-pytorch-api.md#packed-quantization-and-checkpoint-import) adds INT2/3/4/5/6/8, FP4/FP8 Linear and Embedding, standard GPTQ v1/v2 and common GGUF imports, calibration and affine fake quantization. [Quantized KV attention](docs/en/native-pytorch-api.md#quantized-kv-attention) reads packed MHA/GQA/MLA caches directly and is inference-only. The release also includes an [A100-SXM4-40GB tuning archive](docs/en/stack-autotuning.md#distributed-a100-tables); reuse requires matching cache identity and validity, not merely the same GPU model.
-
-## Rust Training and Distributed Tensors
-
-- **Mixed precision:** `Module::to_dtype` preserves parameter IDs, tied aliases and frozen settings. `Fp32MasterOptimizer` wraps an existing optimizer with FP32 master parameters; explicit FP32 gradient accumulation and loss unscale leave parameter storage in FP16/BF16.
-- **Training continuation:** `TrainingRecord::capture_with_dtypes` and `restore_with_dtypes` preserve mixed parameter storage together with optimizer state, scheduler state, pending gradients and caller continuation state.
-- **Distributed execution:** `DataParallel` supports token/sample-weighted replicated training and explicit integer/Bool buffer initialization. `ruda_autodiff::collective` supplies differentiable gather, scatter, sum/mean all-reduce and root broadcast; gather/scatter also accept arbitrary axes. The default ruCCL tensor transport is host-staged; [rust-ascend](https://github.com/shuqi2077/rust-ascend) connects the shared contracts to native NPU HCCL.
-
-See [Training and saving state](docs/en/training.md) and the [ruCCL guide](docs/en/libraries/ruccl.md) for API contracts and usage.
-
-## Experimental Numerical Science
-
-`rusolver` adds host real/complex factorizations, SVD, sparse LU, row-partitioned CG and analytic pullbacks. Device paths include small FP32 batched solvers and real FP32/FP64 blocked LU/Cholesky, reusable factors, Householder QR, least squares, eigen and SVD operations. `ruintegrate` adds host quadrature, infinite-domain transforms, RK45, stiff BDF1 and event location. First-order host solver graph integration is opt-in via `ruda-autodiff/solver-host`. [Extended scope](https://github.com/shuqi2077/RUDA/blob/main/docs/en/libraries/science-extended.md).
-
-See the guides for convergence and backend restrictions. The packages are workspace members but not default members.
-
-## Paths to Hardware
-
-- **NVIDIA GPUs:** CUDA C++ → NVRTC → PTX is the default compilation path. Direct IR → PTX generation is also available as an explicit choice. Both execute through the NVIDIA driver.
-- **Additional execution backends:** Backend source is available for CPU, WGPU, and HIP. See [Compatibility](https://github.com/shuqi2077/RUDA/blob/main/docs/en/compatibility.md) for the scope of support.
+- **Operators:** Native PyTorch matrix operations use `ruBLAS`. Storage-aware FP16/BF16 Tensor Core paths, fused last-axis LayerNorm/RMSNorm (widths 512–16384), and warp-parallel Softmax/reductions eliminate intermediate allocations and extra kernel launches.
+- **Scientific operations:** FP32/FP64 and complex GEMM, fused and grouped GEMM, real triangular solves, `torch.linalg` factorizations/solves, and 1D/2D/nD `torch.fft` dispatch directly to native GPU libraries. See [scientific API contracts](docs/en/native-pytorch-api.md#scientific-operations).
+- **Paged GQA, MLA & TP Engine:** Public `ruDNN` kernels read physical KV pages directly for variable-length prefill/decode, including Split-KV (`splits=1..32`), sliding-window Flash prefill, copy-on-write shared prefix protection, atomic or deterministic `backward_strategy="ordered"` history gradients, and multi-GPU Paged-KV Tensor-Parallel execution.
+- **MoE & Packed Quantization:** Device-offset grouped sigmoid routing, DashMoE grouped FP8/BF16 projections with first-order router/expert autograd, [packed quantization](docs/en/native-pytorch-api.md#packed-quantization-and-checkpoint-import) (INT2/3/4/5/6/8, FP4/FP8 Linear & Embedding, GPTQ v1/v2, GGUF, affine QAT), and [quantized KV attention](docs/en/native-pytorch-api.md#quantized-kv-attention). An [A100-SXM4-40GB tuning archive](docs/en/stack-autotuning.md#distributed-a100-tables) is also included under strict cache-identity validation.
+- **Rust Mixed-Precision & Distributed Training:** `Fp32MasterOptimizer`, `TrainingRecord::capture_with_dtypes`, `DataParallel`, and differentiable collectives (`ruda_autodiff::collective`), with shared collective contracts bridging to [rust-ascend](https://github.com/shuqi2077/rust-ascend) for native NPU HCCL. See [Training and saving state](docs/en/training.md).
+- **Numerical Science (`ruSOLVER` & `ruINTEGRATE`):** Host real/complex factorizations, SVD, sparse LU, row-partitioned CG with analytic pullbacks; GPU batched solvers and blocked FP32/FP64 LU/Cholesky/QR/eigen/SVD; host quadrature, RK45, stiff BDF1, and event location. See [Extended scope](https://github.com/shuqi2077/RUDA/blob/main/docs/en/libraries/science-extended.md).
 
 ## Explore and Contribute
 
-- [Ruda documentation](https://github.com/shuqi2077/RUDA/blob/main/docs/en/README.md): Quickstart, programming guides, compilers, API references, and compute library manuals.
-- [LoRA and NF4 fine-tuning](docs/en/finetuning.md): Prepare local models, supervise causal training, export adapters and resume checkpoints. [中文](docs/zh/finetuning.md).
-- [NVIDIA demo](https://github.com/shuqi2077/RUDA/blob/main/docs/en/getting-started.md): Explore the example and its requirements.
-- [Contributing guide](https://github.com/shuqi2077/RUDA/blob/main/docs/en/CONTRIBUTING.md): Contribute to operators, compilers, runtimes, and frameworks.
-
-If you care about Rust, GPU kernels, compilers, or high-performance computing, join us in taking this stack further and making it faster.
+- [Ruda documentation](https://github.com/shuqi2077/RUDA/blob/main/docs/en/README.md): Quickstart, programming guides, PTX compiler internals, API references, and compute library manuals.
+- [LoRA and NF4 fine-tuning](docs/en/finetuning.md): Supervise causal training, export adapters, and resume checkpoints ([中文](docs/zh/finetuning.md)).
+- [Contributing guide](https://github.com/shuqi2077/RUDA/blob/main/CONTRIBUTING.md): Contribute to operators, compilers, runtimes, and frameworks.
 
 ## Origins and Licensing
 
-[Third-party notices](https://github.com/shuqi2077/RUDA/blob/main/THIRD_PARTY_NOTICES.md)
+See [Third-party notices](https://github.com/shuqi2077/RUDA/blob/main/THIRD_PARTY_NOTICES.md) for upstream attributions (including CubeCL, Burn, FlashInfer, and Reference-LAPACK).
 
-Original Ruda software code that the project has the right to license is available under the [Apache 2.0 + NO CLAUDE License (ApacheNC-2.0)](https://github.com/shuqi2077/RUDA/blob/main/LICENSE). Third-party files remain under their original licenses; the root license does not override the `MIT OR Apache-2.0` declarations in migrated components.
+Original Ruda software code is licensed under the **[Apache 2.0 + NO CLAUDE License](https://github.com/shuqi2077/RUDA/blob/main/LICENSE)** (`LicenseRef-ApacheNC-2.0` — standard Apache-2.0 commercial and open-source permissions for all users except the excluded Anthropic/Claude entities specified in Section 10). Migrated third-party components retain their original `MIT OR Apache-2.0` licenses.

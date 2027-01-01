@@ -1,6 +1,6 @@
 # ruda-torch
 
-Native PyTorch integration for RUDA on a single NVIDIA GPU, exposed as `ruda:0` through PyTorch's PrivateUse1 backend.
+Native PyTorch integration for RUDA on NVIDIA GPUs, exposed as `ruda:0` (and `ruda:0..N` for multi-GPU / tensor-parallel execution) through PyTorch's PrivateUse1 backend.
 
 - Rust package: `ruda-torch-native` (`cdylib`, not published to crates.io).
 - Python package: `ruda-torch`; import: `ruda_torch`.

@@ -12,11 +12,11 @@ Ruda 面向 PTX、HIP 及自有 ISA 构建 Rust 编译与执行路径，同时�
 
 ### 使用已发布的 crate
 
-在应用的 `Cargo.toml` 中添加 [CUDA 后端](https://crates.io/ruda-driver-cuda)：
+在应用的 `Cargo.toml` 中添加 [CUDA 后端](https://crates.io/crates/ruda-driver-cuda)：
 
 ```toml
 [dependencies]
-ruda-driver-cuda = { version = "0.1", features = ["direct-ptx"] }
+ruda-driver-cuda = { version = "0.4", features = ["direct-ptx"] }
 ```
 
 以下示例从源码目录运行。
@@ -64,7 +64,7 @@ cargo run --release --locked -p ruda-llm --features nvidia-ptx --example qwen35_
 
 ### 使用原生 PyTorch 后端
 
-`ruda-torch` 在单张 NVIDIA GPU 上注册 PyTorch 设备 `ruda:0`。安装 PyTorch、setuptools 并准备 C++20 编译器后，沿用上面的 PTX 环境设置，在仓库根目录执行以下命令。Windows 使用 x64 MSVC 开发者终端。
+`ruda-torch` 在 NVIDIA GPU 上注册 PyTorch 原生设备 `ruda:0`（及多卡 `ruda:0..N`）。安装 PyTorch、setuptools 并准备 C++20 编译器后，沿用上面的 PTX 环境设置，在仓库根目录执行以下命令。Windows 使用 x64 MSVC 开发者终端。
 
 ```sh
 cargo build --locked -p ruda-torch-native
@@ -81,7 +81,7 @@ x = torch.arange(4, dtype=torch.float32).to("ruda:0")
 print((x + x).cpu())
 ```
 
-[v0.1.96](https://github.com/shuqi2077/RUDA/releases/tag/v0.1.96) 提供包含 Python 包、C++ 扩展和 Rust 原生库的 Linux／Windows x86_64 wheel。均要求 CPython 3.13；Linux 使用 PyTorch `2.10.0+cu126`（Ubuntu 24.04 构建），Windows 使用 `2.13.0+cu130`。Python 子包版本为 `ruda-torch==0.1.1`；安装命令与兼容要求见 [Release 安装](../../ruda-torch/README.md#release-wheels)。`ruda-torch-native` 由源码构建，不作为 crates.io 包提供。
+[v0.4.0](https://github.com/shuqi2077/RUDA/releases/tag/v0.4.0) 提供包含 Python 包、C++ 扩展和 Rust 原生库的 Linux／Windows x86_64 wheel（也可直接通过 [Google Colab 快速体验 Notebook](https://colab.research.google.com/github/shuqi2077/RUDA/blob/main/examples/notebooks/ruda_colab_quickstart.ipynb) 在线运行）。wheel 均要求 CPython 3.13；Linux 使用 PyTorch `2.10.0+cu126`（Ubuntu 24.04 构建），Windows 使用 `2.13.0+cu130`。Python 子包版本为 `ruda-torch==0.4.0`；安装命令与兼容要求见 [Release 安装](../../ruda-torch/README.md#release-wheels)。`ruda-torch-native` 由源码构建，不作为 crates.io 包提供。
 
 ## 软件栈组织
 

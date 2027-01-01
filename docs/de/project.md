@@ -1,7 +1,7 @@
 # Ruda — Hochleistungsrechnen mit Rust
 
 ![Rust](https://img.shields.io/badge/Rust-2024_Edition-orange?logo=rust&logoColor=white)
-[![License: ApacheNC-2.0](https://img.shields.io/badge/License-ApacheNC--2.0-red.svg)](../../LICENSE)
+[![License: Apache-2.0 (No-Claude)](https://img.shields.io/badge/License-Apache--2.0_(No--Claude)-blue.svg)](../../LICENSE)
 ![Sprache](https://img.shields.io/github/languages/top/shuqi2077/RUDA)
 ![Forks](https://img.shields.io/github/forks/shuqi2077/RUDA?style=flat)
 ![Issues](https://img.shields.io/github/issues/shuqi2077/RUDA)
@@ -19,11 +19,11 @@ Erforderlich sind Git, Rust/Cargo, eine Linker-Toolchain, eine NVIDIA-GPU samt T
 
 ### Eine veröffentlichte Crate verwenden
 
-Fügen Sie das [CUDA-Backend](https://crates.io/ruda-driver-cuda) zur `Cargo.toml` Ihrer Anwendung hinzu:
+Fügen Sie das [CUDA-Backend](https://crates.io/crates/ruda-driver-cuda) zur `Cargo.toml` Ihrer Anwendung hinzu:
 
 ```toml
 [dependencies]
-ruda-driver-cuda = { version = "0.1", features = ["direct-ptx"] }
+ruda-driver-cuda = { version = "0.4", features = ["direct-ptx"] }
 ```
 
 Die folgenden Beispiele werden aus einem Quellcode-Checkout ausgeführt.
@@ -88,7 +88,7 @@ x = torch.arange(4, dtype=torch.float32).to("ruda:0")
 print((x + x).cpu())
 ```
 
-[v0.1.96](https://github.com/shuqi2077/RUDA/releases/tag/v0.1.96) enthält Linux- und Windows-x86_64-Wheels mit Python-Paket, C++-Erweiterung und nativer Rust-Bibliothek. Beide benötigen CPython 3.13: Linux nutzt PyTorch `2.10.0+cu126` (Build auf Ubuntu 24.04), Windows `2.13.0+cu130`. Die Python-Paketversion ist `ruda-torch==0.1.1`; siehe [Release-Installation](../../ruda-torch/README.md#release-wheels). `ruda-torch-native` wird aus dem Quellcode erstellt und ist kein crates.io-Paket.
+[v0.4.0](https://github.com/shuqi2077/RUDA/releases/tag/v0.4.0) enthält Linux- und Windows-x86_64-Wheels mit Python-Paket, C++-Erweiterung und nativer Rust-Bibliothek. Beide benötigen CPython 3.13: Linux nutzt PyTorch `2.10.0+cu126` (Build auf Ubuntu 24.04), Windows `2.13.0+cu130`. Die Python-Paketversion ist `ruda-torch==0.4.0`; siehe [Release-Installation](../../ruda-torch/README.md#release-wheels). `ruda-torch-native` wird aus dem Quellcode erstellt und ist kein crates.io-Paket.
 
 ## Aufbau des Stacks
 
