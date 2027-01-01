@@ -8577,7 +8577,7 @@ dependencies = [
 
 [[package]]
 name = "ruda-onnx"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "burn-tensor",
  "clap",
