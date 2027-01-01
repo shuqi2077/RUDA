@@ -4,7 +4,7 @@
 
 From your first GPU kernel to compute libraries, tensor training, and local model inference. Start with your task, then explore the programming guides and API references.
 
-These guides describe the `v0.3.0` release line. Rust crates keep independent versions; consult their Cargo manifests for exact source versions and the [Rust API reference](rust-api.md) for published rustdoc snapshots. Install the matching `ruda-torch==0.3.0` release wheel, or build the matching source revision. Later `main`-only APIs require a corresponding source build.
+These guides describe the `v0.4.0` release line. Rust crates keep independent versions; consult their Cargo manifests for exact source versions and the [Rust API reference](rust-api.md) for published rustdoc snapshots. Install the matching `ruda-torch==0.4.0` release wheel, or build the matching source revision. Later `main`-only APIs require a corresponding source build.
 
 ## Start here
 
@@ -12,7 +12,7 @@ These guides describe the `v0.3.0` release line. Rust crates keep independent ve
 | --- | --- |
 | Run your first GPU kernel | [Installation and quickstart](getting-started.md) → [Programming guide](programming-guide.md) |
 | Use PyTorch on `ruda:0` | [Native PyTorch quickstart](native-pytorch-quickstart.md) → [Native API](native-pytorch-api.md) |
-| Install v0.3.0 wheels or use packed quantization | [Release installation](../../ruda-torch/README.md#release-wheels) → [GPTQ/GGUF and quantized KV](native-pytorch-api.md#packed-quantization-and-checkpoint-import) |
+| Install v0.4.0 wheels or use packed quantization | [Release installation](../../ruda-torch/README.md#release-wheels) → [GPTQ/GGUF and quantized KV](native-pytorch-api.md#packed-quantization-and-checkpoint-import) |
 | Use matrix, sparse, or neural network operations | [Compute libraries](libraries/README.md) → [Tensors and frameworks](tensor-framework.md) |
 | Train models, accumulate gradients, and save state | [Training and saving state](training.md) |
 | Fine-tune a local model with LoRA or NF4 | [Fine-tuning and recovery](finetuning.md) |
@@ -26,7 +26,7 @@ These guides describe the `v0.3.0` release line. Rust crates keep independent ve
 
 ## Programming guides
 
-- [Native inference operators and FlashInfer migration](flashinfer.md): native Rust APIs, formats and device-buffer contracts (not bundled in v0.3.0 wheels).
+- [Native inference operators and FlashInfer migration](flashinfer.md): native Rust APIs, formats and device-buffer contracts (Rust crate APIs, not exposed via Python wheels).
 
 - [Ruda programming guide](programming-guide.md): host and device code, execution hierarchy, memory, synchronization, and safety.
 - [Tensors and frameworks](tensor-framework.md): device tensors, library dispatch, fusion, and automatic differentiation.

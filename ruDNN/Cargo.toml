@@ -44,16 +44,16 @@ full = ["extended"]
 
 [dependencies]
 serde_json = { version = "1.0", optional = true }
-ruda-driver-cuda = { version = "0.3.6", path = "../ruda-driver/cuda", default-features = false, features = ["std"], optional = true }
-ruda-driver-cann = { version = "0.3.4", path = "../ruda-driver/cann", optional = true }
-rublas = { version = "0.3.6", path = "../ruBLAS", default-features = false, optional = true }
+ruda-driver-cuda = { version = "0.4.0", path = "../ruda-driver/cuda", default-features = false, features = ["std"], optional = true }
+ruda-driver-cann = { version = "0.4.0", path = "../ruda-driver/cann", optional = true }
+rublas = { version = "0.4.0", path = "../ruBLAS", default-features = false, optional = true }
 ruda-kernel = { version = "0.1.63", path = "../ruda-kernel", default-features = false, features = ["kernel-ir"], optional = true }
 bytemuck = { version = "1.16.1", optional = true }
 derive-new = { version = "0.7.0", default-features = false, optional = true }
 enumset = { version = "1.1.10", default-features = false, optional = true }
 half = { version = "=2.7.1", default-features = false, features = ["alloc", "num-traits", "serde", "bytemuck"], optional = true }
 serde = { version = "1.0.204", default-features = false, features = ["derive", "alloc"], optional = true }
-ruda-test-utils = { version = "0.3.6", path = "../ruda-test-utils", default-features = false, optional = true }
+ruda-test-utils = { version = "0.4.0", path = "../ruda-test-utils", default-features = false, optional = true }
 
 [dev-dependencies]
 rurand = { package = "ruRAND", path = "../ruRAND", default-features = false, features = ["std", "tensor"] }
@@ -116,7 +116,7 @@ optional = true
 [dependencies.ruprim]
 package = "ruPRIM"
 path = "../ruPRIM"
-version = "0.3.6"
+version = "0.4.0"
 default-features = false
 optional = true
 

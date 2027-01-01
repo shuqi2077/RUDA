@@ -6,7 +6,7 @@
 
 Von Ihrem ersten GPU-Kernel bis hin zu Rechenbibliotheken, Tensortraining und lokaler Modellinferenz. Beginnen Sie mit Ihrer Aufgabe und erkunden Sie dann die Programmierhandbücher und API-Referenzen.
 
-Diese Anleitungen beschreiben die Release-Reihe `v0.3.0`. Rust-Crates behalten unabhängige Versionen; die Cargo-Manifeste enthalten die genauen Quellversionen und die [Rust-API-Referenz](rust-api.md) verlinkt veröffentlichte rustdoc-Snapshots. Verwenden Sie das passende Release-Wheel `ruda-torch==0.3.0` oder die zugehörige Quellrevision. Spätere APIs nur auf `main` benötigen einen passenden Quellcode-Build.
+Diese Anleitungen beschreiben die Release-Reihe `v0.4.0`. Rust-Crates behalten unabhängige Versionen; die Cargo-Manifeste enthalten die genauen Quellversionen und die [Rust-API-Referenz](rust-api.md) verlinkt veröffentlichte rustdoc-Snapshots. Verwenden Sie das passende Release-Wheel `ruda-torch==0.4.0` oder die zugehörige Quellrevision. Spätere APIs nur auf `main` benötigen einen passenden Quellcode-Build.
 
 ## Beginnen Sie hier
 

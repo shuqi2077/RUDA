@@ -27,7 +27,7 @@ extended = ["heavy"]
 full = ["extended"]
 
 [dependencies]
-ruda-driver-cann = { version = "0.3.4", path = "../ruda-driver/cann", optional = true }
+ruda-driver-cann = { version = "0.4.0", path = "../ruda-driver/cann", optional = true }
 ruda-kernel = { version = "0.1.63", path = "../ruda-kernel", default-features = false }
 ruda = { version = "0.1.66", path = "../ruda", default-features = false }
 half = { version = "=2.7.1", features = ["alloc", "num-traits", "serde", "bytemuck"] }
@@ -47,7 +47,7 @@ optional = true
 
 [dependencies.ruda-test-utils]
 path = "../ruda-test-utils"
-version = "0.3.6"
+version = "0.4.0"
 default-features = false
 optional = true
 
