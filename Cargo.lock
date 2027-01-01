@@ -8793,7 +8793,7 @@ dependencies = [
 
 [[package]]
 name = "ruda-tensor-device"
-version = "0.21.99"
+version = "0.21.100"
 dependencies = [
  "derive-new",
  "futures-lite",
