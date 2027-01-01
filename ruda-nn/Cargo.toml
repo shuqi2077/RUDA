@@ -86,7 +86,7 @@ version = "0.21.83"
 
 [dependencies.ruda-autodiff]
 path = "../ruda-autodiff"
-version = "0.21.84"
+version = "0.21.85"
 default-features = false
 optional = true
 
