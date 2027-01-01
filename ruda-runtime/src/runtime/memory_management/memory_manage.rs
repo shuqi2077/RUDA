@@ -533,6 +533,21 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
         let pin_binding = self.adaptive.as_ref().map(|_| binding.clone());
         let handle = self.get_storage(binding)?;
 
+        let start = offset_start.unwrap_or(0);
+        let end = offset_end.unwrap_or(0);
+        if handle.offset().checked_add(start).is_none()
+            || handle
+                .size()
+                .checked_sub(start)
+                .and_then(|s| s.checked_sub(end))
+                .is_none()
+        {
+            return Err(IoError::NotFound {
+                reason: "Binding offsets exceed the storage allocation size".into(),
+                backtrace: BackTrace::capture(),
+            });
+        }
+
         let handle = match offset_start {
             Some(offset) => handle.offset_start(offset),
             None => handle,

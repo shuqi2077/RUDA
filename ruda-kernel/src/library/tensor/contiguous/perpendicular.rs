@@ -99,7 +99,15 @@ pub fn launch_copy_perpendicular_ref<R: Runtime>(
     output: TensorBinding<R>,
     dtype: StorageType,
 ) {
-    let num_elems = output.shape.iter().product::<usize>();
+    input
+        .validate_in_bounds(dtype.size())
+        .expect("Invalid input TensorBinding for launch_copy_perpendicular_ref");
+    output
+        .validate_writable_in_bounds(dtype.size())
+        .expect("Invalid output TensorBinding for launch_copy_perpendicular_ref");
+    let num_elems = output
+        .checked_num_elements()
+        .expect("Output tensor shape overflow");
     if num_elems == 0 {
         return;
     }
@@ -116,14 +124,20 @@ pub fn launch_copy_perpendicular_ref<R: Runtime>(
         return;
     }
 
+    let in_offset = input.handle.offset_start.unwrap_or(0);
+    let out_offset = output.handle.offset_start.unwrap_or(0);
     let vector_size_input = tensor_vector_size_parallel(
-        client.io_optimized_vector_sizes(dtype.size()),
+        client
+            .io_optimized_vector_sizes(dtype.size())
+            .filter(|&size| in_offset.is_multiple_of((dtype.size() * size) as u64)),
         &input.shape,
         &input.strides,
         axis,
     );
     let vector_size_parallel = tensor_vector_size_parallel(
-        client.io_optimized_vector_sizes(dtype.size()),
+        client
+            .io_optimized_vector_sizes(dtype.size())
+            .filter(|&size| out_offset.is_multiple_of((dtype.size() * size) as u64)),
         &output.shape,
         &output.strides,
         rank - 1,

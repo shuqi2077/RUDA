@@ -125,9 +125,19 @@ impl Handle {
             handle: self.binding(),
         }
     }
+    /// Whether `offset_start` and `offset_end` stay within the backing buffer size.
+    pub fn has_valid_offsets(&self) -> bool {
+        self.size
+            .checked_sub(self.offset_start.unwrap_or(0))
+            .and_then(|s| s.checked_sub(self.offset_end.unwrap_or(0)))
+            .is_some()
+    }
     /// Get the size of the handle, in bytes, accounting for offsets
     pub fn size_in_used(&self) -> u64 {
-        self.size - self.offset_start.unwrap_or(0) - self.offset_end.unwrap_or(0)
+        self.size
+            .checked_sub(self.offset_start.unwrap_or(0))
+            .and_then(|s| s.checked_sub(self.offset_end.unwrap_or(0)))
+            .unwrap_or(0)
     }
     /// Get the total size of the handle, in bytes.
     pub fn size(&self) -> u64 {
@@ -317,12 +327,51 @@ impl Binding {
         }
     }
 
+    /// Whether `offset_start` and `offset_end` stay within the backing buffer size.
+    pub fn has_valid_offsets(&self) -> bool {
+        self.range().is_ok()
+    }
     /// Get the size of the handle, in bytes, accounting for offsets
     pub fn size_in_used(&self) -> u64 {
-        self.size - self.offset_start.unwrap_or(0) - self.offset_end.unwrap_or(0)
+        self.size
+            .checked_sub(self.offset_start.unwrap_or(0))
+            .and_then(|s| s.checked_sub(self.offset_end.unwrap_or(0)))
+            .unwrap_or(0)
     }
     /// Get the total size of the handle, in bytes.
     pub fn size(&self) -> u64 {
         self.size
+    }
+}
+
+#[cfg(test)]
+mod offset_bounds_tests {
+    use super::*;
+    use ruda_core::device::{DeviceId, ServiceId};
+
+    struct TestService;
+
+    #[test]
+    fn handle_and_binding_size_in_used_never_wrap_on_invalid_offsets() {
+        let service = ServiceId::of::<TestService>(DeviceId::new(0, 0));
+        let stream = StreamId::current();
+        let mut handle = Handle::new(service, stream, 16);
+        assert!(handle.has_valid_offsets());
+        assert_eq!(handle.size_in_used(), 16);
+
+        handle.offset_start = Some(20);
+        assert!(!handle.has_valid_offsets());
+        assert_eq!(handle.size_in_used(), 0);
+
+        let mut binding = Handle::new(service, stream, 16).binding();
+        binding.offset_start = Some(10);
+        binding.offset_end = Some(10);
+        assert!(!binding.has_valid_offsets());
+        assert_eq!(binding.size_in_used(), 0);
+
+        binding.offset_start = Some(u64::MAX);
+        binding.offset_end = Some(1);
+        assert!(!binding.has_valid_offsets());
+        assert_eq!(binding.size_in_used(), 0);
     }
 }

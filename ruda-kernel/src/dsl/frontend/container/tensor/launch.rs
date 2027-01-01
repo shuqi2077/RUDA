@@ -1,7 +1,9 @@
+use alloc::{format, string::String, vec::Vec};
 use core::marker::PhantomData;
 
+use ruda_core::backtrace::BackTrace;
 use ruda_core::ir::AddressType;
-use ruda::runtime::server::CopyDescriptor;
+use ruda::runtime::server::{CopyDescriptor, LaunchError};
 use ruda_core::tensor::{Shape, Strides};
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +55,124 @@ impl<R: LaunchMarker> Clone for TensorBinding<R> {
 impl<R: LaunchMarker> TensorBinding<R> {
     pub fn size(&self) -> usize {
         self.shape.iter().product()
+    }
+
+    /// Checked product of all shape dimensions.
+    pub fn checked_num_elements(&self) -> Option<usize> {
+        self.shape
+            .iter()
+            .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+    }
+
+    /// Checked scalar element span (`max_linear_offset + 1`, or `0` when any dimension is `0`).
+    /// Returns `None` if `shape.len() != strides.len()` or if any arithmetic overflows `usize`.
+    pub fn checked_element_span(&self) -> Option<usize> {
+        if self.shape.len() != self.strides.len() {
+            return None;
+        }
+        let num_elems = self.checked_num_elements()?;
+        if num_elems == 0 {
+            return Some(0);
+        }
+        let max_offset = self
+            .shape
+            .iter()
+            .zip(self.strides.iter())
+            .try_fold(0usize, |acc, (&size, &stride)| {
+                (size - 1)
+                    .checked_mul(stride)
+                    .and_then(|term| acc.checked_add(term))
+            })?;
+        max_offset.checked_add(1)
+    }
+
+    /// Whether distinct logical indices map to distinct physical element offsets.
+    pub fn is_nonoverlapping(&self) -> bool {
+        if self.shape.len() != self.strides.len() {
+            return false;
+        }
+        if self.shape.contains(&0) {
+            return true;
+        }
+        let mut dims: Vec<(usize, usize)> = self
+            .shape
+            .iter()
+            .copied()
+            .zip(self.strides.iter().copied())
+            .filter(|&(size, _)| size > 1)
+            .collect();
+        if dims.iter().any(|&(_, stride)| stride == 0) {
+            return false;
+        }
+        dims.sort_unstable_by_key(|&(_, stride)| stride);
+        let mut max_offset = 0usize;
+        for (size, stride) in dims {
+            if stride <= max_offset {
+                return false;
+            }
+            let Some(term) = (size - 1).checked_mul(stride) else {
+                return false;
+            };
+            let Some(next) = max_offset.checked_add(term) else {
+                return false;
+            };
+            max_offset = next;
+        }
+        true
+    }
+
+    /// Validate that `shape`, `strides`, and handle offsets fit within `handle.size_in_used()`
+    /// for elements of `elem_size` bytes, returning the scalar element span.
+    #[allow(clippy::result_large_err)]
+    pub fn validate_in_bounds(&self, elem_size: usize) -> Result<usize, LaunchError> {
+        let invalid = |reason: String| LaunchError::Unknown {
+            reason,
+            backtrace: BackTrace::capture(),
+        };
+        if elem_size == 0 {
+            return Err(invalid("Tensor element size must be non-zero".into()));
+        }
+        if !self.handle.has_valid_offsets() {
+            return Err(invalid(
+                "Tensor binding offsets exceed backing allocation size".into(),
+            ));
+        }
+        if !self
+            .handle
+            .offset_start
+            .unwrap_or(0)
+            .is_multiple_of(elem_size as u64)
+        {
+            return Err(invalid(
+                "Tensor binding offset is not aligned to element size".into(),
+            ));
+        }
+        let span = self.checked_element_span().ok_or_else(|| {
+            invalid("Tensor binding shape and strides mismatch or overflow".into())
+        })?;
+        let required_bytes = (span as u64)
+            .checked_mul(elem_size as u64)
+            .ok_or_else(|| invalid("Tensor binding byte span overflows u64".into()))?;
+        let available_bytes = self.handle.size_in_used();
+        if required_bytes > available_bytes {
+            return Err(invalid(format!(
+                "Tensor binding span ({required_bytes} bytes) exceeds backing allocation ({available_bytes} bytes)"
+            )));
+        }
+        Ok(span)
+    }
+
+    /// Validate bounds, alignment, and non-overlapping strides for a writable output binding.
+    #[allow(clippy::result_large_err)]
+    pub fn validate_writable_in_bounds(&self, elem_size: usize) -> Result<usize, LaunchError> {
+        let span = self.validate_in_bounds(elem_size)?;
+        if !self.is_nonoverlapping() {
+            return Err(LaunchError::Unknown {
+                reason: "Writable tensor binding has overlapping strides".into(),
+                backtrace: BackTrace::capture(),
+            });
+        }
+        Ok(span)
     }
 
     /// Address type required to fully index this tensor handle, assuming scalar access.

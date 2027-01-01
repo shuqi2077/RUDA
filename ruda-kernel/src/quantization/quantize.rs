@@ -4,10 +4,11 @@ use ruda_core::ir::{features::TypeUsage};
 use ruda_core::{e2m1x2, e4m3, e5m2};
 
 use crate::quantization::{
-    layout::{ScalesLayout, scales_view_with_shape as scales_view},
-};
-use crate::quantization::{
-    layout::{ScalesView, scales_layout_with_shape as scales_layout},
+    layout::{
+        ScalesLayout, ScalesView, expected_quant_values_shape, invalid_quant_launch,
+        scales_layout_with_shape as scales_layout, try_scales_view_with_shape,
+        validate_float_elem_type, validate_numeric_elem_type, validate_scales_binding,
+    },
     scheme::{QuantLevel, QuantMode, QuantScheme, QuantStore, QuantValue},
 };
 
@@ -310,6 +311,7 @@ fn copy_scales_kernel<SI: Numeric, FS: Numeric>(
     output[ABSOLUTE_POS] = FS::cast_from(input[ABSOLUTE_POS]);
 }
 
+#[allow(clippy::result_large_err)]
 fn copy_empty_scales<R: Runtime>(
     client: &ComputeClient<R>,
     scale: TensorBinding<R>,
@@ -317,14 +319,28 @@ fn copy_empty_scales<R: Runtime>(
     input_dtype: ElemType,
     output_dtype: ElemType,
 ) -> Result<(), LaunchError> {
-    let working_units = out_scale.shape.iter().product();
+    scale.validate_in_bounds(input_dtype.size())?;
+    out_scale.validate_writable_in_bounds(output_dtype.size())?;
+    let working_units = out_scale
+        .checked_num_elements()
+        .ok_or_else(|| invalid_quant_launch("Output scale shape overflows usize"))?;
     if working_units == 0 {
         return Ok(());
     }
+    let in_units = scale
+        .checked_num_elements()
+        .ok_or_else(|| invalid_quant_launch("Input scale shape overflows usize"))?;
+    if in_units < working_units {
+        return Err(invalid_quant_launch(
+            "Input scale tensor has fewer elements than output scale tensor",
+        ));
+    }
     let ruda_dim = RudaDim::new(client.properties(), working_units);
     let ruda_count = calculate_ruda_count_elemwise(client, working_units, ruda_dim);
-    let address_type = scale.required_address_type(input_dtype.size())
-        .max(out_scale.required_address_type(output_dtype.size()));
+    let address_type = scale
+        .required_address_type(input_dtype.size())
+        .max(out_scale.required_address_type(output_dtype.size()))
+        .max(AddressType::from_len(working_units));
     unsafe {
         copy_scales_kernel::launch_unchecked(
             client,
@@ -365,6 +381,8 @@ pub fn launch_ref_with_scale_dtype<R: Runtime>(
     input_elem: ElemType,
     input_scale_elem: ElemType,
 ) -> Result<(), LaunchError> {
+    validate_float_elem_type(input_elem)?;
+    validate_numeric_elem_type(input_scale_elem)?;
     let param_elem = ElemType::from_quant_param(scheme.param);
 
     match scheme {
@@ -411,7 +429,7 @@ pub fn launch_ref_with_scale_dtype<R: Runtime>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
 fn quantize_native<R: Runtime>(
     client: &ComputeClient<R>,
     input: TensorBinding<R>,
@@ -424,10 +442,10 @@ fn quantize_native<R: Runtime>(
     scale_dtype: ElemType,
 ) -> Result<(), LaunchError> {
     let logical_shape = input.shape.clone();
-    let num_elems: usize = input.shape.iter().product();
-    if num_elems == 0 {
-        return copy_empty_scales(client, scale, out_scale, input_scale_dtype, scale_dtype);
-    }
+    input.validate_in_bounds(input_dtype.size())?;
+    let num_elems = input
+        .checked_num_elements()
+        .ok_or_else(|| invalid_quant_launch("Quantize input shape overflows usize"))?;
     let (range_min, range_max) = scheme.value.range();
 
     match scheme {
@@ -435,19 +453,66 @@ fn quantize_native<R: Runtime>(
             level: QuantLevel::Tensor | QuantLevel::Block(_),
             mode: QuantMode::Symmetric,
             value: QuantValue::E2M1,
-            store: QuantStore::PackedNative(packed_dim),
+            store: QuantStore::PackedNative(_),
             ..
         } => {
-            let packed_axis = input.shape.len() - 1 - *packed_dim;
+            let (expected_output_shape, Some(packed_axis)) =
+                expected_quant_values_shape(&logical_shape, scheme)?
+            else {
+                unreachable!();
+            };
+            if output.shape != expected_output_shape {
+                return Err(invalid_quant_launch(
+                    "Quantized FP4 output shape does not match input logical shape and packing scheme",
+                ));
+            }
+            output.validate_writable_in_bounds(size_of::<e2m1x2>())?;
+            let working_units = output
+                .checked_num_elements()
+                .ok_or_else(|| invalid_quant_launch("Quantize output shape overflows usize"))?;
+            if num_elems == 0 {
+                return copy_empty_scales(client, scale, out_scale, input_scale_dtype, scale_dtype);
+            }
+            validate_scales_binding(
+                &logical_shape,
+                &scale,
+                1,
+                scheme,
+                input_scale_dtype.size(),
+                false,
+            )?;
+            let layout = scales_layout(&logical_shape, &scale, 1, scheme);
+            let scale_address_type = scale.required_address_type(input_scale_dtype.size());
+            let out_scale_address_type = out_scale.required_address_type(scale_dtype.size());
+            let scale_view = try_scales_view_with_shape(
+                &logical_shape,
+                scale,
+                1,
+                scheme,
+                input_scale_dtype.size(),
+                false,
+            )?;
+            let out_scale_view = try_scales_view_with_shape(
+                &logical_shape,
+                out_scale,
+                1,
+                scheme,
+                scale_dtype.size(),
+                true,
+            )?;
+
             let axis_len = input.shape[packed_axis];
             let inner = input.shape[packed_axis + 1..].iter().product::<usize>();
             let address_type = input
                 .required_address_type(input_dtype.size())
-                .max(scale.required_address_type(input_scale_dtype.size()))
-                .max(out_scale.required_address_type(scale_dtype.size()))
-                .max(output.required_address_type(size_of::<e2m1x2>()));
+                .max(scale_address_type)
+                .max(out_scale_address_type)
+                .max(output.required_address_type(size_of::<e2m1x2>()))
+                .max(AddressType::from_len(num_elems));
 
+            let in_offset = input.handle.offset_start.unwrap_or(0);
             let can_vectorize = packed_axis == input.shape.len() - 1
+                && in_offset.is_multiple_of((input_dtype.size() * 2) as u64)
                 && tensor_vector_size_parallel(
                     core::iter::once(2),
                     &input.shape,
@@ -459,7 +524,6 @@ fn quantize_native<R: Runtime>(
                 let fp4_ruda_dim = RudaDim::new(client.properties(), fp4_working_units);
                 let fp4_ruda_count =
                     calculate_ruda_count_elemwise(client, fp4_working_units, fp4_ruda_dim);
-                let layout = scales_layout(&logical_shape, &scale, 1, scheme);
                 unsafe {
                     quantize_symmetric_fp4_native_kernel::launch_unchecked(
                         client,
@@ -468,22 +532,20 @@ fn quantize_native<R: Runtime>(
                         address_type,
                         2,
                         1,
-                        linear_view(input.clone()),
-                        scales_view(&logical_shape, scale.clone(), 1, scheme),
+                        linear_view(input),
+                        scale_view,
                         InputScalar::new(range_min, input_dtype),
                         InputScalar::new(range_max, input_dtype),
-                        linear_view(output.clone()),
-                        scales_view(&logical_shape, out_scale, 1, scheme),
+                        linear_view(output),
+                        out_scale_view,
                         layout,
                         [input_dtype.into(), input_scale_dtype.into(), scale_dtype.into()],
                     )
                 };
             } else {
-                let working_units = output.shape.iter().product();
                 let ruda_dim = RudaDim::new(client.properties(), working_units);
                 let ruda_count =
                     calculate_ruda_count_elemwise(client, working_units, ruda_dim);
-                let layout = scales_layout(&logical_shape, &scale, 1, scheme);
                 unsafe {
                     quantize_symmetric_fp4_native_strided_kernel::launch_unchecked(
                         client,
@@ -493,11 +555,11 @@ fn quantize_native<R: Runtime>(
                         1,
                         1,
                         linear_view(input),
-                        scales_view(&logical_shape, scale, 1, scheme),
+                        scale_view,
                         InputScalar::new(range_min, input_dtype),
                         InputScalar::new(range_max, input_dtype),
-                        linear_view(output.clone()),
-                        scales_view(&logical_shape, out_scale, 1, scheme),
+                        linear_view(output),
+                        out_scale_view,
                         layout,
                         inner,
                         axis_len,
@@ -512,16 +574,60 @@ fn quantize_native<R: Runtime>(
             store: QuantStore::Native,
             ..
         } => {
+            let (expected_output_shape, _) = expected_quant_values_shape(&logical_shape, scheme)?;
+            if output.shape != expected_output_shape {
+                return Err(invalid_quant_launch(
+                    "Native quantized output shape does not match input logical shape",
+                ));
+            }
             let quant_type = ElemType::from_quant_value(scheme.value);
+            output.validate_writable_in_bounds(quant_type.size())?;
+            if num_elems == 0 {
+                return copy_empty_scales(client, scale, out_scale, input_scale_dtype, scale_dtype);
+            }
+            validate_scales_binding(
+                &logical_shape,
+                &scale,
+                1,
+                scheme,
+                input_scale_dtype.size(),
+                false,
+            )?;
+            let scales_layout = scales_layout(&logical_shape, &scale, 1, scheme);
+            let scale_address_type = scale.required_address_type(input_scale_dtype.size());
+            let out_scale_address_type = out_scale.required_address_type(scale_dtype.size());
+            let scale_view = try_scales_view_with_shape(
+                &logical_shape,
+                scale,
+                1,
+                scheme,
+                input_scale_dtype.size(),
+                false,
+            )?;
+            let out_scale_view = try_scales_view_with_shape(
+                &logical_shape,
+                out_scale,
+                1,
+                scheme,
+                scale_dtype.size(),
+                true,
+            )?;
+
+            let in_offset = input.handle.offset_start.unwrap_or(0);
+            let out_offset = output.handle.offset_start.unwrap_or(0);
             let vector_size = tensor_vector_size_parallel(
-                client.io_optimized_vector_sizes(input_dtype.size()).filter(|&size| {
-                    tensor_vector_size_parallel(
-                        core::iter::once(size),
-                        &output.shape,
-                        &output.strides,
-                        output.shape.len() - 1,
-                    ) == size
-                }),
+                client
+                    .io_optimized_vector_sizes(input_dtype.size())
+                    .filter(|&size| {
+                        in_offset.is_multiple_of((input_dtype.size() * size) as u64)
+                            && out_offset.is_multiple_of((quant_type.size() * size) as u64)
+                            && tensor_vector_size_parallel(
+                                core::iter::once(size),
+                                &output.shape,
+                                &output.strides,
+                                output.shape.len() - 1,
+                            ) == size
+                    }),
                 &input.shape,
                 &input.strides,
                 input.shape.len() - 1,
@@ -532,11 +638,10 @@ fn quantize_native<R: Runtime>(
 
             let address_type = input
                 .required_address_type(input_dtype.size())
-                .max(scale.required_address_type(input_scale_dtype.size()))
-                .max(out_scale.required_address_type(scale_dtype.size()))
-                .max(output.required_address_type(quant_type.size()));
-
-            let scales_layout = scales_layout(&logical_shape, &scale, 1, scheme);
+                .max(scale_address_type)
+                .max(out_scale_address_type)
+                .max(output.required_address_type(quant_type.size()))
+                .max(AddressType::from_len(num_elems));
 
             unsafe {
                 quantize_symmetric_native_kernel::launch_unchecked(
@@ -546,14 +651,19 @@ fn quantize_native<R: Runtime>(
                     address_type,
                     vector_size,
                     linear_view(input),
-                    scales_view(&logical_shape, scale, 1, scheme),
+                    scale_view,
                     InputScalar::new(range_min, input_dtype),
                     InputScalar::new(range_max, input_dtype),
-                    linear_view(output.clone()),
-                    scales_view(&logical_shape, out_scale, 1, scheme),
+                    linear_view(output),
+                    out_scale_view,
                     scales_layout,
                     scheme.value,
-                    [input_dtype.into(), input_scale_dtype.into(), scale_dtype.into(), quant_type.into()],
+                    [
+                        input_dtype.into(),
+                        input_scale_dtype.into(),
+                        scale_dtype.into(),
+                        quant_type.into(),
+                    ],
                 )
             }
         }
@@ -563,7 +673,7 @@ fn quantize_native<R: Runtime>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
 fn quantize_packed<R: Runtime>(
     client: &ComputeClient<R>,
     input: TensorBinding<R>,
@@ -575,41 +685,86 @@ fn quantize_packed<R: Runtime>(
     dtype_input_scale: ElemType,
     dtype_param: ElemType,
 ) -> Result<(), LaunchError> {
-    let logical_shape = input.shape.clone();
-    let num_elems: usize = input.shape.iter().product();
-
-    let packed_axis = match scheme {
+    if !matches!(
+        scheme,
         QuantScheme {
             level: QuantLevel::Tensor | QuantLevel::Block(_),
             mode: QuantMode::Symmetric,
-            store: QuantStore::PackedU32(dim),
+            store: QuantStore::PackedU32(_),
             ..
-        } => {
-            input.shape.len() - 1 - *dim
         }
-        QuantScheme { .. } => panic!("Unsupported quantization scheme {scheme:?}"),
+    ) {
+        panic!("Unsupported quantization scheme {scheme:?}");
+    }
+    let logical_shape = input.shape.clone();
+    let (expected_output_shape, Some(packed_axis)) =
+        expected_quant_values_shape(&logical_shape, scheme)?
+    else {
+        unreachable!();
     };
+    if output.shape != expected_output_shape {
+        return Err(invalid_quant_launch(
+            "Quantized packed output shape does not match input logical shape and packing scheme",
+        ));
+    }
+    input.validate_in_bounds(dtype_input.size())?;
+    output.validate_writable_in_bounds(size_of::<u32>())?;
+    let num_elems = input
+        .checked_num_elements()
+        .ok_or_else(|| invalid_quant_launch("Quantize input shape overflows usize"))?;
+    let working_units = output
+        .checked_num_elements()
+        .ok_or_else(|| invalid_quant_launch("Quantize output shape overflows usize"))?;
     if num_elems == 0 {
         return copy_empty_scales(client, scale, out_scale, dtype_input_scale, dtype_param);
     }
+
+    validate_scales_binding(
+        &logical_shape,
+        &scale,
+        1,
+        scheme,
+        dtype_input_scale.size(),
+        false,
+    )?;
+    let scales_layout = scales_layout(&logical_shape, &scale, 1, scheme);
+    let scale_address_type = scale.required_address_type(dtype_input_scale.size());
+    let out_scale_address_type = out_scale.required_address_type(dtype_param.size());
+    let scale_view = try_scales_view_with_shape(
+        &logical_shape,
+        scale,
+        1,
+        scheme,
+        dtype_input_scale.size(),
+        false,
+    )?;
+    let out_scale_view =
+        try_scales_view_with_shape(&logical_shape, out_scale, 1, scheme, dtype_param.size(), true)?;
+
     let num_quants = scheme.num_quants();
     let axis_len = input.shape[packed_axis];
     let inner = input.shape[packed_axis + 1..].iter().product::<usize>();
     let aligned_last_axis = packed_axis == input.shape.len() - 1
         && axis_len.is_multiple_of(num_quants);
-    let can_vectorize = aligned_last_axis && tensor_vector_size_parallel(
-        core::iter::once(num_quants),
-        &input.shape,
-        &input.strides,
-        packed_axis,
-    ) == num_quants;
+    let in_offset = input.handle.offset_start.unwrap_or(0);
+    let can_vectorize = aligned_last_axis
+        && in_offset.is_multiple_of((dtype_input.size() * num_quants) as u64)
+        && tensor_vector_size_parallel(
+            core::iter::once(num_quants),
+            &input.shape,
+            &input.strides,
+            packed_axis,
+        ) == num_quants;
     let input = if aligned_last_axis && !can_vectorize && num_elems >= 2048 {
         into_contiguous(client, input, dtype_input.into()).binding()
     } else {
         input
     };
 
-    let vector_size = if aligned_last_axis {
+    let in_offset = input.handle.offset_start.unwrap_or(0);
+    let vector_size = if aligned_last_axis
+        && in_offset.is_multiple_of((dtype_input.size() * num_quants) as u64)
+    {
         tensor_vector_size_parallel(
             core::iter::once(num_quants),
             &input.shape,
@@ -620,18 +775,16 @@ fn quantize_packed<R: Runtime>(
         1
     };
 
-    let working_units = output.shape.iter().product();
     let ruda_dim = RudaDim::new(client.properties(), working_units);
     let ruda_count = calculate_ruda_count_elemwise(client, working_units, ruda_dim);
     let (range_min, range_max) = scheme.value.range();
 
     let address_type = input
         .required_address_type(dtype_input.size())
-        .max(scale.required_address_type(dtype_input_scale.size()))
-        .max(out_scale.required_address_type(dtype_param.size()))
-        .max(output.required_address_type(size_of::<u32>()));
-
-    let scales_layout = scales_layout(&logical_shape, &scale, 1, scheme);
+        .max(scale_address_type)
+        .max(out_scale_address_type)
+        .max(output.required_address_type(size_of::<u32>()))
+        .max(AddressType::from_len(num_elems));
 
     unsafe {
         quantize_symmetric_packed_kernel::launch_unchecked(
@@ -641,11 +794,11 @@ fn quantize_packed<R: Runtime>(
             address_type,
             vector_size,
             linear_view(input),
-            scales_view(&logical_shape, scale, 1, scheme),
+            scale_view,
             InputScalar::new(range_min, dtype_input),
             InputScalar::new(range_max, dtype_input),
-            linear_view(output.clone()),
-            scales_view(&logical_shape, out_scale, 1, scheme),
+            linear_view(output),
+            out_scale_view,
             scales_layout,
             inner,
             axis_len,

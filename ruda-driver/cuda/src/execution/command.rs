@@ -55,14 +55,30 @@ impl<'a> Command<'a> {
     /// * `Ok(GpuResource)` - The GPU resource associated with the binding.
     /// * `Err(IoError::InvalidHandle)` - If the binding does not correspond to a valid resource.
     pub fn resource(&mut self, binding: Binding) -> Result<GpuResource, IoError> {
+        let claimed = binding
+            .size
+            .checked_sub(binding.offset_start.unwrap_or(0))
+            .and_then(|s| s.checked_sub(binding.offset_end.unwrap_or(0)))
+            .ok_or_else(|| IoError::NotFound {
+                reason: "Binding offsets exceed the allocation size".into(),
+                backtrace: BackTrace::capture(),
+            })?;
         if self.streams.current().capture.recording {
             let owner = self.streams.current().capture.root.expect("recording root");
             self.streams.get(&binding.stream).memory_management_gpu.touch_capture(owner, binding.memory.clone())?;
         }
-        self.streams
+        let resource = self
+            .streams
             .get(&binding.stream)
             .memory_management_gpu
-            .get_resource(binding.memory, binding.offset_start, binding.offset_end)
+            .get_resource(binding.memory, binding.offset_start, binding.offset_end)?;
+        if resource.size < claimed {
+            return Err(IoError::NotFound {
+                reason: "Binding size exceeds backing GPU resource size".into(),
+                backtrace: BackTrace::capture(),
+            });
+        }
+        Ok(resource)
     }
 
     /// Get the stream cursor.

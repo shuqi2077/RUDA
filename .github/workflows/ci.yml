@@ -39,6 +39,8 @@ jobs:
               cargo test --locked -p ruda-kernel --lib mutable_const
               cargo test --locked -p ruda-kernel --lib manual_mma_vector
               cargo test --locked -p ruda-kernel --lib async_copy_group
+              cargo test --locked -p ruda-kernel --lib --features quantization-kernels quantization::
+              cargo test --locked -p ruda-kernel --test quantization --features quantization-kernels --no-run
               cargo check --locked -p ruda --no-default-features --lib
               cargo check --locked -p ruda --no-default-features --features runtime,runtime-storage-bytes --lib
           - name: Unified facade backend compilation

@@ -52,9 +52,15 @@ pub fn launch_ref<R: Runtime>(
         output.shape[0], output.shape[1],
         "input should be a square matrix"
     );
+    output
+        .validate_writable_in_bounds(dtype.size())
+        .expect("Invalid output TensorBinding for identity::launch_ref");
 
+    let offset_start = output.handle.offset_start.unwrap_or(0);
     let vectorization_factor = tensor_vector_size_parallel(
-        client.io_optimized_vector_sizes(dtype.size()),
+        client
+            .io_optimized_vector_sizes(dtype.size())
+            .filter(|&size| offset_start.is_multiple_of((dtype.size() * size) as u64)),
         &output.shape,
         &output.strides,
         1,

@@ -8,10 +8,26 @@ impl CpuServer {
             .buffers
             .iter()
             .map(|binding| {
+                let claimed = binding
+                    .size
+                    .checked_sub(binding.offset_start.unwrap_or(0))
+                    .and_then(|s| s.checked_sub(binding.offset_end.unwrap_or(0)))
+                    .ok_or_else(|| IoError::NotFound {
+                        reason: "Binding offsets exceed the allocation size".into(),
+                        backtrace: BackTrace::capture(),
+                    })?;
                 let stream = self.scheduler.stream(&binding.stream);
-                stream
+                let resource = stream
                     .memory_management
-                    .get_resource(binding.memory.clone(), binding.offset_start, binding.offset_end)
+                    .get_resource(binding.memory.clone(), binding.offset_start, binding.offset_end)?;
+                let (_, actual_len) = resource.get_write_ptr_and_length();
+                if (actual_len as u64) < claimed {
+                    return Err(IoError::NotFound {
+                        reason: "Binding size exceeds backing CPU resource size".into(),
+                        backtrace: BackTrace::capture(),
+                    });
+                }
+                Ok(resource)
             })
             .collect::<Result<Vec<_>, _>>()?;
 
