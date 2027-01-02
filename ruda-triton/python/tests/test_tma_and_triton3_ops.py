@@ -87,7 +87,8 @@ class Triton3LoweringTests(unittest.TestCase):
             %fmax = arith.constant dense<1.0> : tensor<4xf32>
             %fc = tt.clampf %fy, %fmin, %fmax {propagateNan = "all"} : tensor<4xf32>
             %r = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
-            %ptrs = tt.addptr %f_ptr, %r : tensor<4x!tt.ptr<f32>>, tensor<4xi32>
+            %splat_ptr = tt.splat %f_ptr : !tt.ptr<f32> -> tensor<4x!tt.ptr<f32>>
+            %ptrs = tt.addptr %splat_ptr, %r : tensor<4x!tt.ptr<f32>>, tensor<4xi32>
             tt.store %ptrs, %fc : tensor<4x!tt.ptr<f32>>
             tt.return
           }

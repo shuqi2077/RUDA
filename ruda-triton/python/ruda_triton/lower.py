@@ -754,7 +754,7 @@ class Lowering:
     def op_tt_addptr(self, op: Op):
         ptr_name, off_name = op.operands[:2]
         ptr, off = self.get(ptr_name), self.get(off_name)
-        (ty,) = op.result_types()
+        ty = ptr.ty
         size = BYTES[ty.pointee]
         e = self.e
 

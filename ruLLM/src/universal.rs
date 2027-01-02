@@ -198,7 +198,7 @@ impl UniversalCausalConfig {
         }
     }
 
-    pub fn from_json_value(mut raw: Value) -> Result<Self, HuggingFaceLoadError> {
+    pub fn from_json_value(raw: Value) -> Result<Self, HuggingFaceLoadError> {
         let model_type = raw
             .get("model_type")
             .and_then(Value::as_str)
@@ -382,7 +382,7 @@ impl UniversalCausalConfig {
             .get("max_window_layers")
             .and_then(Value::as_u64)
             .map(|v| v as usize);
-        let eos_token_id = raw.remove("eos_token_id");
+        let eos_token_id = raw.get("eos_token_id").cloned();
 
         let cfg = Self {
             architecture,
@@ -2005,7 +2005,7 @@ mod tests {
         assert_eq!(loaded.model.config.layer_sliding_window(1), None);
         assert_eq!(loaded.default_eos_token_ids, vec![1, 15]);
 
-        let gen = loaded
+        let generated = loaded
             .generate_tokens(
                 &[2, 3, 4],
                 GreedyGenerationConfig {
@@ -2015,7 +2015,7 @@ mod tests {
                 &device,
             )
             .unwrap();
-        assert_eq!(gen.generated_token_ids.len(), 3);
+        assert_eq!(generated.generated_token_ids.len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
