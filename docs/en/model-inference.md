@@ -22,6 +22,7 @@ Loaders accept local directories and do not download models. Select the loader f
 
 | Model/input | Loader |
 | --- | --- |
+| Universal dense CausalLM (`llama`, `mistral`, `ministral`, `qwen2`, `qwen3`, `gemma`, `gemma2`, `gemma3_text`, `phi`, `phi3`, `glm4`, `internlm2`, `starcoder2`) | `load_huggingface_universal_pipeline::<B>` / `load_huggingface_universal_causal_lm::<B>` |
 | Unquantized Llama text | `load_huggingface_llama_pipeline::<B>` |
 | Unquantized Qwen2/Qwen2.5 text | `load_huggingface_qwen2_pipeline::<B>` |
 | AWQ GEMM INT4 Qwen2/Qwen2.5 | `load_huggingface_awq_qwen2_pipeline::<R>` |
@@ -108,7 +109,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-`render_chat` handles plain-text Qwen2/Qwen2.5 ChatML messages. Passing `true` adds the assistant generation prefix. Roles also include `System` and `Assistant`; supply messages in conversation order. This API does not accept tool-call messages.
+`render_chat` handles plain-text Qwen2/Qwen2.5 ChatML messages. Passing `true` adds the assistant generation prefix. Roles also include `System` and `Assistant`; supply messages in conversation order. For structured function / tool calling (`<tools>` declarations, `<tool_call>` parsing, and `<tool_response>` multi-turn execution across ChatML, Llama 3, Gemma, Mistral, and Phi-3/4), use `pipeline.generate_chat_with_tools(...)` on `HuggingFaceQwen2Pipeline` or `pipeline.generate_chat(...)` on `UniversalCausalPipeline` (`render_chat_with_tools` / `parse_chat_tool_calls`).
 
 The two boolean arguments to `generate_text` are `add_special_tokens` and `skip_special_tokens`. Do not add special tokens again after rendering ChatML; decoding can skip them. `generated_text` contains only the new reply, while `text` includes both prompt and reply.
 

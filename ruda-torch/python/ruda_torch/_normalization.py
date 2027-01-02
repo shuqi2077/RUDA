@@ -226,18 +226,23 @@ def _update(mean, var, running_mean, running_var, count, momentum, a):
     _C.scientific_call(313, [mean, var, running_mean, running_var], [], [float(momentum), correction])
 
 
+def _invstd_from_var(var, eps):
+    inv = (var + eps).rsqrt()
+    return torch.where(var == 0, torch.zeros_like(inv), inv) if eps == 0 else inv
+
+
 def batch_norm(a, weight, bias, running_mean, running_var, training, momentum, eps, *, out=None, save_mean=None, save_invstd=None):
     channels, count, _ = _batch_shape(a, weight, bias, running_mean, running_var)
     if not training and running_mean is None:
         raise RuntimeError('batch normalization inference requires running statistics')
     x = _batch_matrix(a)
     if training:
-        mean, var, inv = _stats(x, eps, 2)
+        mean, var, inv = _stats(x, eps, 4 if eps == 0 else 2)
         if count:
             _update(mean, var, running_mean, running_var, count, momentum, a)
     else:
         mean = running_mean.resolve_neg().to(_acc(a)).clone()
-        inv = (running_var.resolve_neg().to(_acc(a)) + eps).rsqrt()
+        inv = _invstd_from_var(running_var.resolve_neg().to(_acc(a)), eps)
     value = _batch_restore(_affine(x, mean, inv, weight, bias, 2, channels), a)
     return _write((value, mean, inv), (out, save_mean, save_invstd), (a, weight, bias, running_mean, running_var))
 
@@ -248,7 +253,7 @@ def batch_backward(grad, a, weight, running_mean, running_var, save_mean, save_i
     if save_mean is not None and save_invstd is not None and save_mean.numel() and save_invstd.numel():
         mean, inv = (_saved(v, a, channels, _acc(a)) for v in (save_mean, save_invstd))
     elif not train and running_mean is not None:
-        mean, inv = running_mean.to(_acc(a)), (running_var.to(_acc(a)) + eps).rsqrt()
+        mean, inv = running_mean.to(_acc(a)), _invstd_from_var(running_var.to(_acc(a)), eps)
     elif count == 0:
         mean = a.new_zeros((channels,), dtype=_acc(a));inv = mean
     else:

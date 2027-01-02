@@ -187,9 +187,20 @@
 #include <torch/csrc/utils/pybind.h> // Tensor caster without the full C++ frontend
 #include <torch/csrc/utils/python_arg_parser.h>
 #include <torch/library.h>
+#if __has_include(<ATen/core/dispatch/Dispatcher.h>)
+#include <ATen/core/dispatch/Dispatcher.h>
+#endif
+#if __has_include(<ATen/native/CPUFallback.h>)
+#include <ATen/native/CPUFallback.h>
+#define RUDA_HAS_CPU_FALLBACK 1
+#else
+#define RUDA_HAS_CPU_FALLBACK 0
+#endif
 #include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
 #include <c10/core/DeviceGuard.h>
 #include <cstdio>
+#include <cstdlib>
+#include <cctype>
 #include <algorithm>
 #include <type_traits>
 #include <cstring>
@@ -976,8 +987,73 @@ at::Scalar scalar(const at::Tensor& value) {
   auto converted = value.scalar_type() == at::kFloat ? value : value.to(at::kFloat);
   return read_scalar<float>(converted);
 }
-void unsupported(const c10::OperatorHandle& op, torch::jit::Stack*) {
-  TORCH_CHECK_NOT_IMPLEMENTED(false, "RUDA GPU operator not implemented: ", op.schema().operator_name(), "; CPU fallback is disabled");
+int parse_initial_fallback_mode() {
+  const char* raw = std::getenv("RUDA_TORCH_FALLBACK");
+  if (!raw || !*raw) return 0;
+  std::string val(raw);
+  val.erase(0, val.find_first_not_of(" \t\r\n"));
+  if (!val.empty()) val.erase(val.find_last_not_of(" \t\r\n") + 1);
+  for (char& ch : val) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  if (val == "cpu" || val == "auto" || val == "1" || val == "true" || val == "yes" || val == "on") {
+    return 1;
+  }
+  return 0;
+}
+
+bool parse_initial_fallback_warn() {
+  const char* raw = std::getenv("RUDA_TORCH_FALLBACK_WARN");
+  if (!raw || !*raw) return true;
+  std::string val(raw);
+  val.erase(0, val.find_first_not_of(" \t\r\n"));
+  if (!val.empty()) val.erase(val.find_last_not_of(" \t\r\n") + 1);
+  for (char& ch : val) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  if (val == "0" || val == "false" || val == "no" || val == "off" || val == "quiet") {
+    return false;
+  }
+  return true;
+}
+
+std::atomic<int> g_fallback_mode{parse_initial_fallback_mode()};
+std::atomic<bool> g_fallback_warn{parse_initial_fallback_warn()};
+std::atomic<uint64_t> g_cpu_fallback_calls{0};
+std::mutex g_fallback_stats_mutex;
+std::unordered_map<std::string, uint64_t> g_cpu_fallback_ops;
+
+void unsupported(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
+  const auto& op_id = op.schema().operator_name();
+  const std::string op_name = op_id.overload_name.empty()
+      ? op_id.name
+      : (op_id.name + "." + op_id.overload_name);
+#if RUDA_HAS_CPU_FALLBACK
+  if (g_fallback_mode.load(std::memory_order_relaxed) == 1 && stack != nullptr) {
+    bool should_warn = false;
+    {
+      std::lock_guard<std::mutex> lock(g_fallback_stats_mutex);
+      uint64_t& count = g_cpu_fallback_ops[op_name];
+      if (count == 0 && g_fallback_warn.load(std::memory_order_relaxed)) {
+        should_warn = true;
+      }
+      ++count;
+    }
+    g_cpu_fallback_calls.fetch_add(1, std::memory_order_relaxed);
+    if (should_warn) {
+      TORCH_WARN("RUDA GPU operator ", op_name,
+                 " is not natively implemented; falling back to CPU (RUDA_TORCH_FALLBACK=cpu).");
+    }
+    if (stream_native) {
+      stream_command(4, stream_command(0));
+    } else if (sync_native) {
+      synchronize();
+    }
+    at::native::cpu_fallback(op, stack);
+    return;
+  }
+#endif
+  TORCH_CHECK_NOT_IMPLEMENTED(
+      false,
+      "RUDA GPU operator not implemented: ",
+      op_name,
+      "; CPU fallback is disabled (set RUDA_TORCH_FALLBACK=cpu or ruda_torch.set_fallback_mode('cpu') to enable)");
 }
 #include "fused_autograd_dispatch.inc"
 void record_tensor_stream(at::Tensor& value, c10::Stream stream) {
@@ -1301,7 +1377,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     rms_norm_native = reinterpret_cast<RMSNorm>(addresses[10]);
     stream_native = reinterpret_cast<StreamInterop>(addresses[11]);
     paged_native = reinterpret_cast<Paged>(addresses[12]);
-    synchronize();
+    // Lazy device initialization: do not open a physical GPU context on device 0 during module
+    // import (avoids polluting rank 0 VRAM in multi-GPU jobs and allows importing on build hosts).
     at::RegisterPrivateUse1HooksInterface(new Hooks());
   });
   m.attr("paged_backward_api_version") = 2;
@@ -1808,4 +1885,46 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         pybind11::arg("logical_device") = 0,
         pybind11::arg("owner") = pybind11::none());
   m.def("synchronize", synchronize, pybind11::call_guard<pybind11::gil_scoped_release>());
+  m.def("has_privateuse1_kernel", [](const std::string& op_name, const std::string& overload_name) {
+    const auto handle = c10::Dispatcher::singleton().findSchema(c10::OperatorName(op_name, overload_name));
+    if (!handle.has_value()) return false;
+    return handle->hasKernelForDispatchKey(c10::DispatchKey::PrivateUse1)
+        || handle->hasKernelForDispatchKey(c10::DispatchKey::CompositeImplicitAutograd)
+        || handle->hasKernelForDispatchKey(c10::DispatchKey::CompositeExplicitAutograd)
+        || handle->hasKernelForDispatchKey(c10::DispatchKey::CompositeExplicitAutogradNonFunctional);
+  });
+  m.def("has_explicit_privateuse1_kernel", [](const std::string& op_name, const std::string& overload_name) {
+    const auto handle = c10::Dispatcher::singleton().findSchema(c10::OperatorName(op_name, overload_name));
+    if (!handle.has_value()) return false;
+    return handle->hasKernelForDispatchKey(c10::DispatchKey::PrivateUse1);
+  });
+  m.def("get_fallback_mode", []() { return g_fallback_mode.load(std::memory_order_relaxed); });
+  m.def("get_fallback_warn", []() { return g_fallback_warn.load(std::memory_order_relaxed); });
+  m.def("set_fallback_mode", [](int mode, bool warn) {
+    TORCH_CHECK(mode == 0 || mode == 1, "invalid RUDA fallback mode code (expected 0='error' or 1='cpu')");
+#if !RUDA_HAS_CPU_FALLBACK
+    TORCH_CHECK(mode == 0, "ATen CPUFallback header was unavailable when building ruda_torch._C");
+#endif
+    const int prev = g_fallback_mode.exchange(mode, std::memory_order_relaxed);
+    g_fallback_warn.store(warn, std::memory_order_relaxed);
+    return prev;
+  });
+  m.def("cpu_fallback_stats", []() {
+    pybind11::dict ops_dict;
+    {
+      std::lock_guard<std::mutex> lock(g_fallback_stats_mutex);
+      for (const auto& kv : g_cpu_fallback_ops) {
+        ops_dict[pybind11::str(kv.first)] = kv.second;
+      }
+    }
+    pybind11::dict out;
+    out["calls"] = g_cpu_fallback_calls.load(std::memory_order_relaxed);
+    out["ops"] = ops_dict;
+    return out;
+  });
+  m.def("reset_cpu_fallback_stats", []() {
+    g_cpu_fallback_calls.store(0, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(g_fallback_stats_mutex);
+    g_cpu_fallback_ops.clear();
+  });
 }

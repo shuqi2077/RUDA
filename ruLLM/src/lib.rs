@@ -37,6 +37,7 @@ mod qwen3;
 mod qwen35;
 pub mod qwen4;
 pub mod training;
+pub mod universal;
 #[cfg(feature = "tensor-parallel")]
 pub use deepseek2::parallel::load_huggingface_mla_expert_parallel;
 #[cfg(feature = "tensor-parallel")]
@@ -137,6 +138,13 @@ pub use continuous_batch::{
 };
 pub use generation::*;
 pub use huggingface::*;
+pub use universal::{
+    ChatTemplateFamily, ChatToolChoice, ChatToolDefinition, ChatToolFunction, ChatTurnMessage,
+    ChatTurnRole, GeneratedChatTurn, LoadedUniversalCausalLm, ParsedChatToolCall,
+    UniversalActivationKind, UniversalArchitectureKind, UniversalCausalConfig, UniversalCausalLm,
+    UniversalCausalPipeline, UniversalNormKind, load_huggingface_universal_causal_lm,
+    load_huggingface_universal_pipeline, parse_chat_tool_calls, render_chat_with_tools,
+};
 pub use llama::awq::{AwqBackend, AwqLlamaForCausalLm};
 pub use llama::gguf::{GgufBackend, GgufCausalLm, GgufLoadError, LoadedGguf, load_gguf};
 #[cfg(feature = "tensor-parallel")]

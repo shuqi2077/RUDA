@@ -30,7 +30,20 @@ def _scalar(value):
 
 def _first_order():
     if torch.is_grad_enabled():
-        raise RuntimeError("RUDA BLAS supports first-order differentiation only")
+        from ._autograd_mode import is_higher_order_autograd_enabled
+        if not is_higher_order_autograd_enabled():
+            raise RuntimeError("RUDA BLAS supports first-order differentiation only; use ruda_torch.higher_order_autograd() for create_graph=True")
+
+
+def _sum_to_shape(value: torch.Tensor, target_shape: tuple[int, ...], conjugate: bool = False) -> torch.Tensor:
+    if conjugate and value.is_complex():
+        value = value.conj()
+    while value.ndim > len(target_shape):
+        value = value.sum(dim=0)
+    for axis, (cur, tgt) in enumerate(zip(value.shape, target_shape)):
+        if tgt == 1 and cur != 1:
+            value = value.sum(dim=axis, keepdim=True)
+    return value
 
 def _raw_gemm(a, b, c=None, *, alpha=1, beta=0, ta=False, tb=False, ca=False, cb=False, math=0, strategy=0):
     alpha, beta = _scalar(alpha), _scalar(beta)
@@ -99,6 +112,30 @@ class _Gemm(torch.autograd.Function):
             return (None,) * 11
         a, b = ctx.saved_tensors
         alpha, beta, ta, tb, ca, cb, math, strategy = ctx.options
+        if torch.is_grad_enabled():
+            op_a = a.transpose(-2, -1) if ta else a
+            op_a = op_a.conj() if (ca and op_a.is_complex()) else op_a
+            op_b = b.transpose(-2, -1) if tb else b
+            op_b = op_b.conj() if (cb and op_b.is_complex()) else op_b
+            da = db = dc = None
+            if ctx.needs_input_grad[0]:
+                g_a = torch.matmul(grad, op_b.transpose(-2, -1).conj() if op_b.is_complex() else op_b.transpose(-2, -1))
+                if alpha != 1:
+                    g_a = g_a * (alpha.conjugate() if g_a.is_complex() else alpha.real)
+                if ta:
+                    g_a = g_a.transpose(-2, -1)
+                da = _sum_to_shape(g_a, tuple(a.shape), ca)
+            if ctx.needs_input_grad[1]:
+                g_b = torch.matmul(op_a.transpose(-2, -1).conj() if op_a.is_complex() else op_a.transpose(-2, -1), grad)
+                if alpha != 1:
+                    g_b = g_b * (alpha.conjugate() if g_b.is_complex() else alpha.real)
+                if tb:
+                    g_b = g_b.transpose(-2, -1)
+                db = _sum_to_shape(g_b, tuple(b.shape), cb)
+            if ctx.c_shape is not None and ctx.needs_input_grad[2]:
+                g_c = grad * (beta.conjugate() if grad.is_complex() else beta.real)
+                dc = _sum_to_shape(g_c, ctx.c_shape)
+            return da, db, dc, None, None, None, None, None, None, None, None
         da = db = dc = None
         if ctx.needs_input_grad[0]:
             da = _raw_gemm(grad, b, alpha=alpha.conjugate(), tb=not tb, cb=not cb, math=math, strategy=strategy)
@@ -151,6 +188,24 @@ class _Fused(torch.autograd.Function):
             return (None,) * 6
         a, b, bias = ctx.saved_tensors
         activation, strategy = ctx.options
+        if torch.is_grad_enabled():
+            al = a.detach().requires_grad_(bool(ctx.needs_input_grad[0]))
+            bl = b.detach().requires_grad_(bool(ctx.needs_input_grad[1]))
+            cl = bias.detach().requires_grad_(bool(ctx.needs_input_grad[2]))
+            z_ref = torch.matmul(al.float(), bl.float()) + cl.float()
+            if activation == 1:
+                z_ref = torch.relu(z_ref)
+            elif activation == 2:
+                z_ref = 0.5 * z_ref * (1.0 + (0.7978845608028654 * (z_ref + 0.044715 * z_ref * z_ref * z_ref)).tanh())
+            z_ref = z_ref.to(grad.dtype)
+            targets = [t for t, use in ((al, ctx.needs_input_grad[0]), (bl, ctx.needs_input_grad[1]), (cl, ctx.needs_input_grad[2])) if use]
+            if not targets:
+                return (None,) * 6
+            computed = iter(torch.autograd.grad(z_ref, targets, grad, create_graph=True))
+            da = next(computed) if ctx.needs_input_grad[0] else None
+            db = next(computed) if ctx.needs_input_grad[1] else None
+            dbias = next(computed) if ctx.needs_input_grad[2] else None
+            return da, db, dbias, None, None, None
         # Recompute FP32 pre-activation with the same GEMM path, without storing
         # an extra pre-activation matrix in the fused forward.
         z = _raw_fused(a,b,bias,0,strategy,torch.float32)

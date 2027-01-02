@@ -60,9 +60,14 @@ pub unsafe extern "C" fn ruda_torch_stream(
     checked(|| {
         assert!(!result.is_null());
         let ordinal = super::current_device_ordinal();
+        if op == 0 {
+            unsafe {
+                *result = current_for(ordinal);
+            }
+            return;
+        }
         let device = super::client_for(ordinal).device_id();
         let value = match op {
-            0 => current_for(ordinal),
             1 => interop::command(
                 device,
                 if flags == 0 {

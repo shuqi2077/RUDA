@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import os
 import sys
 from dataclasses import dataclass
 import torch
@@ -228,14 +229,17 @@ def quantize_packed(x, *, format='int4', group_size=128, symmetric=True,
 class PackedLinear(nn.Module):
     """Packed frozen base with native input gradients; LoRA may wrap this module.
 
-    tensor_core decodes weight tiles into the FP16/BF16 activation dtype and
-    accumulates in FP32. scalar retains FP32 decoded-weight arithmetic.
+    ``tensor_core`` decodes weight tiles into the FP16/BF16 activation dtype and
+    accumulates in FP32. ``scalar`` retains FP32 decoded-weight arithmetic.
+    ``auto`` selects ``tensor_core`` for batched/prefill FP16/BF16 inputs (``M >= 8``)
+    on Tensor Core-capable CUDA devices and ``scalar`` for low-batch decode or FP32.
     """
     def __init__(self, weight: PackedQuantizedTensor, bias=None, *, strategy='scalar'):
         super().__init__()
-        if strategy not in ('scalar', 'tensor_core'):
-            raise ValueError('packed Linear strategy must be scalar or tensor_core')
+        if strategy not in ('scalar', 'tensor_core', 'auto'):
+            raise ValueError('packed Linear strategy must be scalar, tensor_core or auto')
         self.strategy = strategy
+        self._runtime_strategy: str | None = None
         if len(weight.shape) != 2:
             raise ValueError('PackedLinear requires [out,in] weights')
         self.out_features, self.in_features = weight.shape
@@ -277,13 +281,54 @@ class PackedLinear(nn.Module):
     def from_linear(cls, linear, *, strategy='scalar', **kwargs):
         return cls(quantize_packed(linear.weight, **kwargs), linear.bias, strategy=strategy)
 
+    def _can_use_auto_tensor_core(self, x_2d: torch.Tensor) -> bool:
+        if x_2d.dtype not in (torch.float16, torch.bfloat16) or x_2d.shape[0] < 8 or self.out_features <= 0:
+            return False
+        pkg = sys.modules.get(__package__)
+        if pkg is None:
+            return False
+        active_fn = getattr(pkg, 'active_backend', None)
+        if not callable(active_fn) or active_fn() != 'cuda':
+            return False
+        native = getattr(pkg, '_native', None)
+        c_ext = getattr(pkg, '_C', None)
+        if native is None or c_ext is None:
+            return False
+        if not hasattr(native, 'ruda_torch_packed_matmul_api_version') or getattr(c_ext, 'packed_matmul_api_version', None) != 1:
+            return False
+        cap_fn = getattr(pkg, 'get_device_capability', None)
+        if not callable(cap_fn):
+            return False
+        major, _minor = cap_fn(x_2d.device)
+        if x_2d.dtype == torch.float16 and major < 7:
+            return False
+        if x_2d.dtype == torch.bfloat16 and major < 8:
+            return False
+        return (self.out_features + 15) // 16 <= 2147483647
+
     def forward(self, x):
         if x.device.type != 'ruda' or x.device != self.codes.device or x.dtype not in _FLOATS or x.shape[-1] != self.in_features:
             raise ValueError('packed Linear input device/dtype/width mismatch')
         shape = x.shape[:-1] + (self.out_features,)
-        multiply = _tensor_core_linear if self.strategy == 'tensor_core' else _linear
-        result = multiply(x.reshape(-1, self.in_features).contiguous(), self.codes, self.scales,
-            self.offsets, self.group_index, _layout(self.format, self.group_size, (self.out_features, self.in_features)), False).reshape(shape)
+        x_2d = x.reshape(-1, self.in_features).contiguous()
+        eff_strategy = getattr(self, '_runtime_strategy', None) or self.strategy
+        if eff_strategy == 'scalar' and os.environ.get('RUDA_TORCH_PACKED_STRATEGY', '').strip().lower() == 'auto':
+            eff_strategy = 'auto'
+        use_tc = eff_strategy == 'tensor_core' or (eff_strategy == 'auto' and self._can_use_auto_tensor_core(x_2d))
+        layout = _layout(self.format, self.group_size, (self.out_features, self.in_features))
+        if use_tc:
+            max_tc_rows = 65535 * 16
+            if x_2d.shape[0] <= max_tc_rows:
+                result_2d = _tensor_core_linear(x_2d, self.codes, self.scales, self.offsets, self.group_index, layout, False)
+            else:
+                chunks = [
+                    _tensor_core_linear(x_2d[r0:r0 + max_tc_rows], self.codes, self.scales, self.offsets, self.group_index, layout, False)
+                    for r0 in range(0, x_2d.shape[0], max_tc_rows)
+                ]
+                result_2d = torch.cat(chunks, dim=0)
+        else:
+            result_2d = _linear(x_2d, self.codes, self.scales, self.offsets, self.group_index, layout, False)
+        result = result_2d.reshape(shape)
         return result if self.bias is None else result + self.bias.to(dtype=x.dtype)
 
 

@@ -1,6 +1,5 @@
 import math
 import torch
-from torch.autograd.function import once_differentiable
 
 
 def _columns(flash):
@@ -114,11 +113,56 @@ def _context(ctx,inputs,output):
     ctx.mark_non_differentiable(stats,rng);ctx.set_materialize_grads(False)
 
 
-@once_differentiable
+def _higher_order_dense_backward(q, k, v, mask, grad, score_shape, mask_kind, causal, scale, p, need_mask, needs_qkv):
+    if 0 < p < 1:
+        raise RuntimeError("higher-order attention backward does not support stochastic dropout (0 < p < 1)")
+    need_q, need_k, need_v = needs_qkv
+    ql = q.detach().requires_grad_(bool(need_q))
+    kl = k.detach().requires_grad_(bool(need_k))
+    vl = v.detach().requires_grad_(bool(need_v))
+    ml = mask.detach().requires_grad_(bool(need_mask))
+
+    qf, kf, vf = ql.float(), kl.float(), vl.float()
+    if qf.shape[1] != kf.shape[1]:
+        reps = qf.shape[1] // kf.shape[1]
+        kf = kf.repeat_interleave(reps, dim=1)
+        vf = vf.repeat_interleave(reps, dim=1)
+    scores = torch.matmul(qf, kf.transpose(-2, -1)) * float(scale)
+    if causal:
+        l_len, s_len = qf.shape[-2], kf.shape[-2]
+        c_mask = torch.triu(torch.ones((l_len, s_len), dtype=torch.bool, device=q.device), diagonal=1)
+        scores = scores.masked_fill(c_mask, float("-inf"))
+    if mask_kind == 1:
+        b_mask = (ml == 0).expand(score_shape).reshape(scores.shape)
+        scores = scores.masked_fill(b_mask, float("-inf"))
+    elif mask_kind == 2:
+        scores = scores + ml.expand(score_shape).reshape(scores.shape)
+    probs = torch.softmax(scores, dim=-1)
+    out = torch.matmul(probs, vf).to(q.dtype)
+
+    targets = []
+    slots = []
+    for idx, (leaf, flag) in enumerate(((ql, need_q), (kl, need_k), (vl, need_v), (ml, need_mask))):
+        if flag:
+            targets.append(leaf)
+            slots.append(idx)
+    grads = [None, None, None, None]
+    if targets:
+        computed = torch.autograd.grad(out, targets, grad, create_graph=True, allow_unused=True)
+        for slot, g_val in zip(slots, computed):
+            grads[slot] = g_val
+    return grads[0], grads[1], grads[2], grads[3]
+
+
 def _gradient(ctx,grad,_stats,_rng):
     if grad is None:return (None,)*ctx.argument_count
     q,k,v,mask,stats,rng=ctx.saved_tensors
     need_mask=ctx.policy[1]==2 and ctx.needs_input_grad[3]
+    if torch.is_grad_enabled():
+        dq,dk,dv,dm=_higher_order_dense_backward(
+            q,k,v,mask,grad,*ctx.policy,need_mask,ctx.needs_input_grad[:3]
+        )
+        return dq,dk,dv,dm if need_mask else None,*(None for _ in range(ctx.argument_count-4))
     operation=indexed_backward if ctx.partition else backward
     dq,dk,dv,dm=operation(q,k,v,mask,grad,stats,rng,*ctx.policy,need_mask,*ctx.partition)
     return dq,dk,dv,dm if need_mask else None,*(None for _ in range(ctx.argument_count-4))

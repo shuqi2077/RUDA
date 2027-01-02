@@ -39,8 +39,8 @@ def gptq_linear(state, prefix, *, in_features, out_features, bits, group_size,
     decoders that mask v1 zero+1 modulo 2**bits; this is explicit for boundary
     zero points because legacy GPTQ implementations disagree on that case.
     """
-    if strategy not in ('scalar', 'tensor_core'):
-        raise ValueError('packed Linear strategy must be scalar or tensor_core')
+    if strategy not in ('scalar', 'tensor_core', 'auto'):
+        raise ValueError('packed Linear strategy must be scalar, tensor_core or auto')
     if checkpoint_format not in ('gptq', 'gptq_v2') or bits not in (2, 3, 4, 8):
         raise ValueError('expected standard GPTQ/v2 with 2/3/4/8-bit codes')
     if sys.byteorder != 'little':
@@ -114,8 +114,8 @@ def load_gptq_safetensors(model, directory, *, target_modules, config=None, devi
     No architecture, key renaming, remote code or download is inferred. Dynamic
     per-module bits/group_size/desc_act config overrides are resolved explicitly.
     """
-    if strategy not in ('scalar', 'tensor_core'):
-        raise ValueError('packed Linear strategy must be scalar or tensor_core')
+    if strategy not in ('scalar', 'tensor_core', 'auto'):
+        raise ValueError('packed Linear strategy must be scalar, tensor_core or auto')
     config = dict(_config(directory) if config is None else config)
     if config.get('quant_method', 'gptq').lower() != 'gptq' or config.get('is_marlin_format', False):
         raise ValueError('checkpoint is not standard GPTQ')

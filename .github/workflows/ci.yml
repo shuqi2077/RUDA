@@ -59,6 +59,7 @@ jobs:
               cargo test --locked -p ruda-kernel --test quantization --features quantization-kernels --no-run
               cargo check --locked -p ruda --no-default-features --lib
               cargo check --locked -p ruda --no-default-features --features runtime,runtime-storage-bytes --lib
+              python3 -m unittest discover -s ruda-triton/python/tests -p 'test_tma_and_triton3_ops.py'
           - name: Unified facade backend compilation
             key: facade-backends
             command: |
@@ -69,6 +70,7 @@ jobs:
               cargo check --locked -p ruda --no-default-features --features cuda,hip,wgpu,runtime-exclusive-memory-only --lib
               cargo check --locked -p ruda-torch-native --no-default-features --features backend-rocm
               cargo check --locked -p ruda-torch-native --no-default-features --features backend-wgpu
+              cargo check --locked -p ruda-torch-native --no-default-features --features backend-cpu
               cargo check --locked -p ruda-torch-ascend
           - name: Native libraries and CUDA compiler checks
             key: native-cuda

@@ -314,8 +314,8 @@ def load_gguf(model, paths, *, name_map, device='ruda:0', dtype=torch.float16,
     Extra GGUF tensors are allowed; every model parameter requires a mapping.
     """
     from .packed_quantization import PackedEmbedding
-    if strategy not in ('scalar', 'tensor_core'):
-        raise ValueError('packed Linear strategy must be scalar or tensor_core')
+    if strategy not in ('scalar', 'tensor_core', 'auto'):
+        raise ValueError('packed Linear strategy must be scalar, tensor_core or auto')
     source = GGUFWeights(paths)
     row_permutations = {} if row_permutations is None else row_permutations
     originals = list(model.named_parameters(remove_duplicate=False)) + list(model.named_buffers(remove_duplicate=False))

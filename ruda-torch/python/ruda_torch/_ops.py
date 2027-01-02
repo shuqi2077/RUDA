@@ -59,6 +59,23 @@ def _apply(op, a, b=None, *, out=None, scalar=0.0):
         out = _out(a.shape, a)
     if out.shape != a.shape:
         raise RuntimeError("RUDA output shape mismatch")
+    total_elems = a.numel()
+    if total_elems > (1 << 31) - 1 and a.ndim >= 1:
+        split_axis = next((ax for ax, dim_sz in enumerate(a.shape) if dim_sz > 1), None)
+        if split_axis is not None:
+            inner_elems = total_elems // a.shape[split_axis]
+            step = max(1, (1 << 29) // max(inner_elems, 1))
+            if step < a.shape[split_axis]:
+                for s0 in range(0, a.shape[split_axis], step):
+                    s1 = min(a.shape[split_axis], s0 + step)
+                    _apply(
+                        op,
+                        a.narrow(split_axis, s0, s1 - s0),
+                        b.narrow(split_axis, s0, s1 - s0),
+                        out=out.narrow(split_axis, s0, s1 - s0),
+                        scalar=scalar,
+                    )
+                return out
     if a.dtype in _wide_dtypes or b.dtype in _wide_dtypes or out.dtype in _wide_dtypes or _has_complex32(a, b, out):
         from ._scientific import execute
         execute(op, a, b, out, scalar)

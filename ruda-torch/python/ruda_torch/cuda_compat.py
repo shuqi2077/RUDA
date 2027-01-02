@@ -1089,6 +1089,8 @@ def transfer_to_ruda(
     enable_triton: bool = False,
     patch_distributed: bool = True,
     disable_cuda_extensions: bool = True,
+    shim_ecosystem_extensions: bool = True,
+    bridge_cuda_ops: bool = False,
     coerce_bf16_on_pre_ampere: bool | None = None,
     _target_device_type: str = "ruda",
 ) -> None:
@@ -1123,6 +1125,8 @@ def transfer_to_ruda(
             "enable_triton": enable_triton,
             "patch_distributed": patch_distributed,
             "disable_cuda_extensions": disable_cuda_extensions,
+            "shim_ecosystem_extensions": shim_ecosystem_extensions,
+            "bridge_cuda_ops": bridge_cuda_ops,
             "coerce_bf16_on_pre_ampere": coerce_bf16_on_pre_ampere,
             "_target_device_type": _target_device_type,
         }
@@ -1220,6 +1224,14 @@ def transfer_to_ruda(
                     _disable_transformers_cuda_only_kernels(mod)
             _transformers_hook = _TransformersImportHook()
             sys.meta_path.insert(0, _transformers_hook)
+
+        if shim_ecosystem_extensions:
+            from .ext_bridge import install_ecosystem_shims
+            install_ecosystem_shims(override=True)
+
+        if bridge_cuda_ops:
+            from .ext_bridge import enable_cuda_op_bridge
+            enable_cuda_op_bridge()
 
         _saved_env.clear()
         if enable_triton:
@@ -1326,11 +1338,23 @@ def restore_cuda() -> None:
             setattr(mod, attr, orig_val)
         _saved_transformers_attrs.clear()
 
+        from .ext_bridge import (
+            disable_cuda_op_bridge,
+            is_cuda_op_bridge_enabled,
+            is_ecosystem_shims_installed,
+            uninstall_ecosystem_shims,
+        )
+        if is_cuda_op_bridge_enabled():
+            disable_cuda_op_bridge()
+        if is_ecosystem_shims_installed():
+            uninstall_ecosystem_shims()
+
         for key, prev in _saved_env.items():
             if prev is None:
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = prev
+
         _saved_env.clear()
 
 

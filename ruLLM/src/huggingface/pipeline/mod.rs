@@ -119,6 +119,62 @@ impl<B: Backend> HuggingFaceQwen2Pipeline<B> {
         self.encode(&prompt, false)
     }
 
+    /// Render Qwen2/Qwen2.5 ChatML messages with `<tools>` declarations and `<tool_call>` turns.
+    pub fn render_chat_with_tools(
+        &self,
+        messages: &[crate::ChatTurnMessage],
+        tools: &[crate::ChatToolDefinition],
+        tool_choice: crate::ChatToolChoice,
+        add_generation_prompt: bool,
+    ) -> Result<String, HuggingFaceLoadError> {
+        crate::render_chat_with_tools(
+            crate::ChatTemplateFamily::ChatMl,
+            messages,
+            tools,
+            tool_choice,
+            add_generation_prompt,
+        )
+    }
+
+    pub fn encode_chat_with_tools(
+        &self,
+        messages: &[crate::ChatTurnMessage],
+        tools: &[crate::ChatToolDefinition],
+        tool_choice: crate::ChatToolChoice,
+        add_generation_prompt: bool,
+    ) -> Result<Vec<i32>, HuggingFaceLoadError> {
+        let prompt = self.render_chat_with_tools(messages, tools, tool_choice, add_generation_prompt)?;
+        self.encode(&prompt, false)
+    }
+
+    /// Generate a Qwen2/Qwen2.5 chat turn and parse any structured `<tool_call>` blocks.
+    pub fn generate_chat_with_tools(
+        &self,
+        messages: &[crate::ChatTurnMessage],
+        tools: &[crate::ChatToolDefinition],
+        tool_choice: crate::ChatToolChoice,
+        generation: GreedyGenerationConfig,
+        device: &B::Device,
+    ) -> Result<crate::GeneratedChatTurn, HuggingFaceLoadError> {
+        let prompt =
+            self.render_chat_with_tools(messages, tools, tool_choice.clone(), true)?;
+        let generated = self.generate_text(&prompt, generation, false, true, device)?;
+        let (content, tool_calls) =
+            if tools.is_empty() || matches!(tool_choice, crate::ChatToolChoice::None) {
+                (generated.generated_text.clone(), Vec::new())
+            } else {
+                crate::parse_chat_tool_calls(&generated.generated_text, "qwen2")
+            };
+        Ok(crate::GeneratedChatTurn {
+            content,
+            tool_calls,
+            raw_generated_text: generated.generated_text,
+            token_ids: generated.token_ids,
+            generated_token_ids: generated.generated_token_ids,
+            stopped_on_eos: generated.stopped_on_eos,
+        })
+    }
+
     pub fn generate_text(
         &self,
         prompt: &str,

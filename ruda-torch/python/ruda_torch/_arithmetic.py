@@ -1,4 +1,5 @@
 from functools import lru_cache
+import math
 import torch
 
 from . import _C
@@ -6,6 +7,21 @@ from ._indexing import _logical
 from ._ops import _numeric_dtypes, _integral_dtypes, _storage_dtypes
 from ._ordering import _output
 from ._broadcast import broadcast_shapes
+
+_MAX_UINT31_ELEMENTS = (1 << 31) - 1
+_CHUNK_TARGET_ELEMENTS = 1 << 29
+
+
+def _slice_broadcast_operand(val, shape: tuple[int, ...], axis: int, start: int, end: int):
+    if not isinstance(val, torch.Tensor) or val.ndim == 0 or val.device.type == "cpu":
+        return val
+    pad = len(shape) - val.ndim
+    if axis < pad:
+        return val
+    local_axis = axis - pad
+    if val.shape[local_axis] == 1:
+        return val
+    return val.narrow(local_axis, start, end - start)
 
 
 @lru_cache(maxsize=1)
@@ -52,6 +68,26 @@ def arithmetic(a, b=None, *, op, alpha=1, inplace=False, out=None):
             raise RuntimeError('arithmetic output requires a compatible dtype on the operation device')
         for value in tensors:
             _C.check_inplace(out, value)
+    total_elems = math.prod(shape)
+    if total_elems > _MAX_UINT31_ELEMENTS and len(shape) >= 1:
+        split_axis = next((ax for ax, dim_sz in enumerate(shape) if dim_sz > 1), None)
+        if split_axis is not None:
+            inner_elems = total_elems // shape[split_axis]
+            step = max(1, _CHUNK_TARGET_ELEMENTS // max(inner_elems, 1))
+            if step < shape[split_axis]:
+                target_dtype = out.dtype if out is not None else dtype
+                if out is not None and tuple(out.shape) == shape:
+                    dest = out
+                else:
+                    dest = torch.empty(shape, dtype=target_dtype, device=device)
+                for s0 in range(0, shape[split_axis], step):
+                    s1 = min(shape[split_axis], s0 + step)
+                    a_sub = _slice_broadcast_operand(a, shape, split_axis, s0, s1)
+                    b_sub = None if unary else _slice_broadcast_operand(b, shape, split_axis, s0, s1)
+                    dest_sub = dest.narrow(split_axis, s0, s1 - s0)
+                    chunk_val = arithmetic(a_sub, b_sub, op=op, alpha=alpha, inplace=False, out=None)
+                    dest_sub.copy_(chunk_val)
+                return dest if (out is None or dest is out) else _output(dest, out, tensors, cast=True)
     if dtype.is_complex:
         from ._complex32_ops import binary, negate
         if unary:

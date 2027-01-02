@@ -5,7 +5,6 @@ hidden CPU execution fallback are used. This is not native backward capture.
 """
 import torch
 import struct
-from torch.autograd.function import once_differentiable
 from ._graph_spec import NO_WEIGHT, UNARY_CODES
 
 
@@ -247,6 +246,7 @@ class StaticGraphFunction(torch.autograd.Function):
         graph._check_bindings()
         ctx.layout = graph._layout
         ctx.device = graph._device
+        ctx.higher_order = bool(getattr(graph, '_higher_order', False))
         ctx.input_count = len(inputs)
         ctx.set_materialize_grads(False)
         # Originals provide version guards; snapshots protect against subsequent
@@ -258,9 +258,40 @@ class StaticGraphFunction(torch.autograd.Function):
         return tuple(graph._tensors[i].clone() for i in graph._layout.output_indices)
 
     @staticmethod
-    @once_differentiable
     def backward(ctx, *grad_outputs):
         saved = ctx.saved_tensors  # Also checks the original input versions.
-        gradients = backward_values(ctx.layout, saved[ctx.input_count:], grad_outputs, ctx.device)
+        snapshots = saved[ctx.input_count:]
         needed = ctx.needs_input_grad[2:]
+        if torch.is_grad_enabled():
+            from ._autograd_mode import is_higher_order_autograd_enabled
+            if not (ctx.higher_order or is_higher_order_autograd_enabled()):
+                raise RuntimeError('StaticGraph supports first-order gradients only unless higher_order=True or ruda_torch.higher_order_autograd() is active')
+            leaves = tuple(
+                value.detach().requires_grad_(bool(use and value.is_floating_point()))
+                for value, use in zip(snapshots, needed, strict=True)
+            )
+            values = forward_values(ctx.layout, leaves, ctx.device)
+            selected = [
+                (values[i], grad)
+                for i, grad in zip(ctx.layout.output_indices, grad_outputs, strict=True)
+                if grad is not None and values[i].requires_grad
+            ]
+            differentiable = tuple(leaf for leaf in leaves if leaf.requires_grad)
+            if not selected or not differentiable:
+                return (None, None, *((None,) * len(leaves)))
+            computed = iter(
+                torch.autograd.grad(
+                    tuple(v for v, _ in selected),
+                    differentiable,
+                    tuple(g for _, g in selected),
+                    create_graph=True,
+                    allow_unused=True,
+                )
+            )
+            return (
+                None,
+                None,
+                *(next(computed) if leaf.requires_grad else None for leaf in leaves),
+            )
+        gradients = backward_values(ctx.layout, snapshots, grad_outputs, ctx.device)
         return (None, None, *(g if use else None for g, use in zip(gradients, needed, strict=True)))

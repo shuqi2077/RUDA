@@ -30,6 +30,13 @@ assert y.data_ptr() == ext.data_ptr()
 
 External out-of-tree hardware plugins implementing `ruda_torch_plugin.h` can also be registered programmatically prior to import or via `RUDA_TORCH_PLUGIN_DIRS` / `RUDA_TORCH_LIBRARY` / Python entry-point group `ruda_torch.backends`.
 
+## Ecosystem Shims, Zero-Copy CUDA C++ Extension Bridge & Higher-Order Autograd
+
+- **All-Backend Ecosystem Shims** (`ruda_torch.install_ecosystem_shims()` / `with ruda_torch.ecosystem_shims():`, automatically active during `ruda_torch.transfer_to_ruda()`): provides drop-in GPU implementations of `flash_attn` (`flash_attn_func`, `flash_attn_varlen_func`, `flash_attn_qkvpacked_func`, `flash_attn_kvpacked_func`, `flash_attn_with_kvcache`), `xformers.ops` (`memory_efficient_attention`, `LowerTriangularMask`, `BlockDiagonalCausalMask`, `SwiGLU`), and `causal_conv1d` (`causal_conv1d_fn`, `causal_conv1d_update`) across CUDA, ROCm, Metal, WGPU, CPU, and Ascend.
+- **Zero-Copy Foreign CUDA C++ Extension Bridge** (`ruda_torch.wrap_cuda_extension(fn)`, `ruda_torch.bridge_cuda_module(mod)`, `ruda_torch.enable_cuda_op_bridge()`): zero-copy bridges arbitrary third-party `pybind11` / `torch.ops.*` CUDA C++ kernels on `ruda:0` tensors via DLPack without copying device buffers.
+- **2D & 3D Spatial Tensor Core Fast Paths**: `Conv2d` (pointwise, patch-embed, strided/dilated/grouped forward & backward), `ConvTranspose2d` (forward & backward), and `Conv3d` / `ConvTranspose3d` (forward & backward for 3D video diffusion VAEs) execute through native GPU `im2col`/`col2im` + `ruBLAS` Tensor Core GEMM.
+- **Higher-Order Autograd & Portable `StaticGraph`**: standard PyTorch ATen ops (`F.scaled_dot_product_attention`, `nn.LayerNorm`, `nn.Linear`, etc.) support `create_graph=True` out-of-the-box; fused RUDA training primitives (`ruda_torch.rms_norm`, `layer_norm`, `silu_mul`, `StaticGraph`, `gemm`) support 2nd/Nth-order derivatives via `higher_order=True` or `with ruda_torch.higher_order_autograd():`. `ruda_torch.PortableStaticGraph` provides preallocated zero-copy graph replay across all backend plugins.
+
 ## Build and install
 
 Install the [NVIDIA environment](https://github.com/shuqi2077/RUDA/blob/main/docs/en/getting-started.md), Rust/Cargo, Python with PyTorch and setuptools, and a C++20 compiler. On Windows, use an x64 MSVC developer shell. Run the following from the RUDA repository root.
@@ -121,7 +128,12 @@ x = torch.arange(4, dtype=torch.float32).to('ruda:0')
 print((x + x).cpu())
 ```
 
-Import registers `torch.ruda` and the device. Another PrivateUse1 backend cannot already be registered in the same process. RUDA tensors are distinct from `torch.cuda` tensors; use the `ruda` device explicitly. Unsupported operators raise an error rather than silently executing through a generic CPU fallback.
+Import registers `torch.ruda` and the device. Another PrivateUse1 backend cannot already be registered in the same process. RUDA tensors are distinct from `torch.cuda` tensors; use the `ruda` device explicitly.
+
+Operator dispatch follows a three-tier architecture:
+1. **Tier 1 — Native RUDA GPU kernels**: Explicit C++ and Python `PrivateUse1` registrations (`ruBLAS`, `ruDNN`, `ruSOLVER`, `ruFFT`, fused norms/activations, spatial Tensor Core fast paths) always take top precedence.
+2. **Tier 2 — On-device `torch._decomp` GPU decompositions** (`RUDA_TORCH_DECOMP=1` by default): Unregistered composite/long-tail ATen and PrimTorch operators in `torch._decomp.decomposition_table` (plus synthesized `.out` and unary in-place `_` variants) automatically decompose into Tier-1 RUDA GPU primitives on `ruda:0` with full autograd and zero host transfers (`ruda_torch.decomposed_aten_ops()`).
+3. **Tier 3 — Configurable catch-all fallback** (`RUDA_TORCH_FALLBACK=error` by default): Remaining unimplemented operators raise `NotImplementedError` rather than silently copying to CPU. Opt into boxed CPU fallback explicitly via `RUDA_TORCH_FALLBACK=cpu`, `ruda_torch.set_fallback_mode("cpu")`, or `with ruda_torch.fallback_mode("cpu"):`, and inspect hit counts via `ruda_torch.fallback_stats()`.
 
 ### Opt-in `torch.cuda` redirection (`transfer_to_ruda`)
 
@@ -367,7 +379,7 @@ native-region overloads, supported metadata and execution policies.
 
 ## Packed quantization, GPTQ and GGUF
 
-`PackedQuantizedTensor`, `PackedLinear`, `PackedEmbedding` and `quantize_packed` provide native packed INT2/3/4/5/6/8, FP4 E2M1 and FP8 E4M3/E5M2 storage and execution. Linear supports input gradients with frozen weights and can be wrapped by LoRA; the current packed matmul uses FP32 scalar accumulation, not Tensor Core GEMM. `scaled_float8_mm` returns FP16/BF16/FP32, not FP8.
+`PackedQuantizedTensor`, `PackedLinear`, `PackedEmbedding` and `quantize_packed` provide native packed INT2/3/4/5/6/8, FP4 E2M1 and FP8 E4M3/E5M2 storage and execution. Linear supports input gradients with frozen weights and can be wrapped by LoRA; `PackedLinear(..., strategy="auto")` (or `RUDA_TORCH_PACKED_STRATEGY=auto` / `optimize_transformers_inference(model)`) automatically dispatches batched FP16/BF16 inputs (`M >= 8`) to cooperative 16x16x16 Tensor Core MMA with FP32 accumulation while retaining low-latency scalar GEMV for low-batch decode. `scaled_float8_mm` returns FP16/BF16/FP32, not FP8.
 
 `gptq_linear` / `load_gptq_safetensors` import standard 2/3/4/8-bit GPTQ v1/v2 with `g_idx`. `GGUFWeights` / `load_gguf` import GGUF v2/v3 Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q8_1 and Q2_K through Q6_K plus Q8_K. Import repacks integer codes without requantizing or materializing full floating weights. Construct the model explicitly and supply selected GPTQ modules or GGUF name/row-layout mappings; Marlin and GGUF IQ/TQ formats are not supported.
 

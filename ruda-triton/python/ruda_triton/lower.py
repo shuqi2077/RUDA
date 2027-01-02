@@ -56,6 +56,7 @@ class Val:
     uniform: dict | None = None
     gen: Callable | None = None
     block_ptr: tuple | None = None
+    pad_nan: bool = False
 
     @property
     def is_tensor(self) -> bool:
@@ -404,8 +405,25 @@ class Lowering:
 
     # Lowering driver ---------------------------------------------------------------------
     def run(self) -> dict:
+        desc_inits: list[tuple[str, Type, int, list[int], list[int]]] = []
         for name, ty in self.func.args:
-            if ty.elem == "ptr" and not ty.is_tensor:
+            if ty.is_tensor_desc:
+                rank = len(ty.block_shape)
+                p_idx = self.num_ptrs
+                self.arg_kinds.append(("ptr", ty.pointee))
+                self.num_ptrs += 1
+                sh_idxs = []
+                for _ in range(rank):
+                    sh_idxs.append(len(self.scalar_types))
+                    self.scalar_types.append("i64")
+                    self.arg_kinds.append(("scalar", "i64"))
+                st_idxs = []
+                for _ in range(rank):
+                    st_idxs.append(len(self.scalar_types))
+                    self.scalar_types.append("i64")
+                    self.arg_kinds.append(("scalar", "i64"))
+                desc_inits.append((name, ty, p_idx, sh_idxs, st_idxs))
+            elif ty.elem == "ptr" and not ty.is_tensor:
                 self.env[name] = Val(ty, scalar={"p": self.num_ptrs})
                 self.arg_kinds.append(("ptr", ty.pointee))
                 self.num_ptrs += 1
@@ -425,6 +443,21 @@ class Lowering:
                 local = self.e.local("u64")
                 self.e.mov(local, val.scalar)
                 self.env[name] = Val(val.ty, scalar=local)
+        for name, ty, p_idx, sh_idxs, st_idxs in desc_inits:
+            base_loc = self.e.local("u64")
+            self.e.mov(base_loc, {"p": p_idx})
+            sh_locs = []
+            for idx in sh_idxs:
+                loc = self.e.local("i64")
+                self.e.mov(loc, {"s": idx})
+                sh_locs.append(loc)
+            st_locs = []
+            for idx in st_idxs:
+                loc = self.e.local("i64")
+                self.e.mov(loc, {"s": idx})
+                st_locs.append(loc)
+            offs = tuple(const(0, "i32") for _ in sh_locs)
+            self.env[name] = Val(ty, block_ptr=(base_loc, tuple(sh_locs), tuple(st_locs), offs))
         self.block(self.func.body)
         return {
             "name": self.func.name,
@@ -475,12 +508,41 @@ class Lowering:
 
     # Constants, ranges, ids --------------------------------------------------------------
     def op_arith_constant(self, op: Op):
+        import re
         (ty,) = op.result_types() or [Type(None, "i1")]
         text = op.body.strip()
         if text.startswith("dense<"):
-            inner = text[len("dense<"):text.rindex(">")]
+            inner = text[len("dense<"):text.rindex(">")].strip()
             if inner.startswith("["):
-                raise LoweringError("non-splat dense constants")
+                tokens = re.findall(
+                    r"0x[0-9a-fA-F]+|true|false|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?",
+                    inner,
+                )
+                if len(tokens) != ty.numel:
+                    raise LoweringError(f"dense constant has {len(tokens)} values, expected {ty.numel}")
+                parsed = []
+                for tok in tokens:
+                    if ty.elem == "i1":
+                        parsed.append(const(tok in ("true", "1"), "i1"))
+                    elif ty.elem in FLOATS:
+                        val = _bits_to_float(int(tok, 16), ty.elem) if tok.lower().startswith("0x") else float(tok)
+                        parsed.append(const(val, ty.elem))
+                    else:
+                        parsed.append(const(int(tok, 0), ty.elem))
+                e = self.e
+
+                def select_const(idx: dict, lo: int = 0, hi: int = len(parsed)) -> dict:
+                    if hi - lo == 1:
+                        return parsed[lo]
+                    mid = (lo + hi) // 2
+                    return e.sel(
+                        e.cmp("lt", idx, const(mid, "i32")),
+                        select_const(idx, lo, mid),
+                        select_const(idx, mid, hi),
+                    )
+
+                self.bind(op, [self.make(ty, lambda s: select_const(self.safe_index(ty.numel, s)), select_const)])
+                return
             value = inner
         else:
             value = text
@@ -597,6 +659,97 @@ class Lowering:
             outs.append(self.gather([src], tys[part], index, lambda i, v: v[0]))
         self.bind(op, outs)
 
+    def op_tt_unsplat(self, op: Op):
+        (out_ty,) = op.result_types()
+        src = self.get(op.operands[0])
+        if not src.is_tensor:
+            self.bind(op, [Val(out_ty, scalar=src.scalar)])
+            return
+        if src.uniform is not None:
+            self.bind(op, [Val(out_ty, scalar=src.uniform)])
+            return
+        (arr, ty), = self.stage([src], 0)
+        val = self.e.shld(arr, ty, const(0, "i32"))
+        self.e.barrier()
+        self.bind(op, [Val(out_ty, scalar=val)])
+
+    def op_tt_cat(self, op: Op):
+        (out_ty,) = op.result_types()
+        a, b = (self.get(n) for n in op.operands[:2])
+        axis = int(op.attr("axis") or op.attr("dim") or 0)
+        split_len = a.ty.shape[axis]
+        e = self.e
+        (sa, ta), (sb, tb) = self.stage([a, b], 0)
+
+        def per_slot(s):
+            idx = self.safe_index(out_ty.numel, s)
+            cs = self.coords(idx, out_ty.shape)
+            in_first = e.cmp("lt", cs[axis], const(split_len, "i32"))
+            cs_a = list(cs)
+            cs_a[axis] = e.sel(in_first, cs[axis], const(0, "i32"))
+            cs_b = list(cs)
+            cs_b[axis] = e.sel(in_first, const(0, "i32"), e.bin("sub", cs[axis], const(split_len, "i32")))
+            va = e.shld(sa, ta, self.flatten(cs_a, a.ty.shape))
+            vb = e.shld(sb, tb, self.flatten(cs_b, b.ty.shape))
+            return e.sel(in_first, va, vb)
+
+        res = self.make(out_ty, per_slot)
+        e.barrier()
+        self.bind(op, [res])
+
+    def op_tt_gather(self, op: Op):
+        (out_ty,) = op.result_types()
+        src, indices = (self.get(n) for n in op.operands[:2])
+        axis = int(op.attr("axis") or 0)
+        axis_len = src.ty.shape[axis]
+        e = self.e
+        (s_src, t_src), (s_idx, t_idx) = self.stage([src, indices], 0)
+
+        def per_slot(s):
+            flat = self.safe_index(out_ty.numel, s)
+            cs = self.coords(flat, out_ty.shape)
+            raw_idx = e.cast(e.shld(s_idx, t_idx, flat), "i32")
+            clamped = e.bin("min", e.bin("max", raw_idx, const(0, "i32")), const(max(axis_len - 1, 0), "i32"))
+            cs[axis] = clamped
+            return e.shld(s_src, t_src, self.flatten(cs, src.ty.shape))
+
+        res = self.make(out_ty, per_slot)
+        e.barrier()
+        self.bind(op, [res])
+
+    def op_tt_histogram(self, op: Op):
+        (out_ty,) = op.result_types()
+        src = self.get(op.operands[0])
+        mask = self.get(op.operands[1]) if len(op.operands) > 1 else None
+        bins = out_ty.numel
+        p_in = src.ty.numel
+        e = self.e
+        staged = [src] + ([mask] if mask is not None else [])
+        staged_arrs = self.stage(staged, 0)
+        s_src, t_src = staged_arrs[0]
+        hist_arr = e.shared_array("i32", bins, len(staged_arrs))
+        tid = e.cast({"b": "tid"}, "i32")
+
+        def compute_bin(b):
+            cnt = e.copy(const(0, "i32"))
+
+            def step(k):
+                val = e.cast(e.shld(s_src, t_src, k), "i32")
+                hit = e.cmp("eq", val, b)
+                if mask is not None:
+                    s_msk, t_msk = staged_arrs[1]
+                    hit = e.bin("and", hit, e.shld(s_msk, t_msk, k))
+                e.mov(cnt, e.sel(hit, e.bin("add", cnt, const(1, "i32")), cnt))
+
+            self.counted_loop(const(0, "i32"), const(p_in, "i32"), step)
+            e.shst(hist_arr, b, cnt)
+
+        self.counted_loop(tid, const(bins, "i32"), compute_bin, e.threads)
+        e.barrier()
+        res = self.make(out_ty, lambda s: e.shld(hist_arr, "i32", self.safe_index(bins, s)))
+        e.barrier()
+        self.bind(op, [res])
+
     # Memory ------------------------------------------------------------------------------
     def op_tt_addptr(self, op: Op):
         ptr_name, off_name = op.operands[:2]
@@ -639,7 +792,146 @@ class Lowering:
             e.bin("add", off, e.cast(delta, "i32"))
             for off, delta in zip(offsets, deltas)
         )
-        self.bind(op, [Val(out_ty, block_ptr=(base, shapes, strides, new_offsets))])
+        self.bind(op, [Val(out_ty, block_ptr=(base, shapes, strides, new_offsets), pad_nan=ptr.pad_nan)])
+
+    # Hopper / Blackwell TMA Tensor Descriptors -------------------------------------------
+    def op_tt_make_tensor_descriptor(self, op: Op):
+        (out_ty,) = op.result_types()
+        rank = len(out_ty.block_shape)
+        ops = [self.get(n) for n in op.operands]
+        e = self.e
+        base = ops[0].scalar
+        shapes = tuple(e.cast(ops[1 + i].scalar, "i64") for i in range(rank))
+        strides = tuple(e.cast(ops[1 + rank + i].scalar, "i64") for i in range(rank))
+        offsets = tuple(const(0, "i32") for _ in range(rank))
+        pad_attr = (op.attr("padding") or "").strip()
+        pad_nan = ("NAN" in pad_attr.upper() or pad_attr == "2") and out_ty.pointee in FLOATS
+        self.bind(op, [Val(out_ty, block_ptr=(base, shapes, strides, offsets), pad_nan=pad_nan)])
+
+    def op_tt_descriptor_load(self, op: Op):
+        (out_ty,) = op.result_types()
+        ops = [self.get(n) for n in op.operands]
+        desc = ops[0]
+        e = self.e
+        base, shapes, strides, _ = desc.block_ptr
+        offsets = tuple(e.cast(o.scalar, "i32") for o in ops[1:])
+        shifted = Val(desc.ty, block_ptr=(base, shapes, strides, offsets), pad_nan=desc.pad_nan)
+        checked = tuple(range(len(desc.ty.block_shape)))
+        elem = out_ty.elem
+        pad_const = const(float("nan") if (desc.pad_nan and elem in FLOATS) else 0, elem)
+
+        def per_slot(s):
+            addr, cond = self._block_ptr_address_and_cond(shifted, checked, s)
+            out = e.local(elem)
+            e.mov(out, pad_const)
+            e.if_(cond, lambda: e.emit({"k": "ld", "out": out["l"], "ptr": addr}))
+            return out
+
+        self.bind(op, [self.make(out_ty, per_slot)])
+
+    def op_tt_descriptor_store(self, op: Op):
+        ops = [self.get(n) for n in op.operands]
+        desc, val = ops[0], ops[-1]
+        e = self.e
+        base, shapes, strides, _ = desc.block_ptr
+        offsets = tuple(e.cast(o.scalar, "i32") for o in ops[1:-1])
+        shifted = Val(desc.ty, block_ptr=(base, shapes, strides, offsets), pad_nan=desc.pad_nan)
+        checked = tuple(range(len(desc.ty.block_shape)))
+        numel = math.prod(desc.ty.block_shape)
+        for s in range(e.slots_for(numel)):
+            addr, cond = self._block_ptr_address_and_cond(shifted, checked, s)
+            e.if_(cond, lambda s=s, addr=addr: e.emit({"k": "st", "ptr": addr, "val": self.slot(val, s)}))
+
+    def op_tt_descriptor_reduce(self, op: Op):
+        ops = [self.get(n) for n in op.operands]
+        desc, val = ops[0], ops[-1]
+        kind = (op.attr("kind") or op.body.strip().split()[0]).strip().lower().split("::")[-1]
+        rmw_op, unsigned = self.ATOMIC_RMW.get(kind, ("add", False))
+        e = self.e
+        base, shapes, strides, _ = desc.block_ptr
+        offsets = tuple(e.cast(o.scalar, "i32") for o in ops[1:-1])
+        shifted = Val(desc.ty, block_ptr=(base, shapes, strides, offsets), pad_nan=desc.pad_nan)
+        checked = tuple(range(len(desc.ty.block_shape)))
+        numel = math.prod(desc.ty.block_shape)
+        elem = simt_type(val.ty)
+        aty = UNSIGNED.get(elem, elem) if unsigned else elem
+        for s in range(e.slots_for(numel)):
+            addr, cond = self._block_ptr_address_and_cond(shifted, checked, s)
+
+            def do_atom(s=s, addr=addr):
+                aptr = e.bitcast(addr, "atomic_" + aty)
+                tmp = e.local(aty)
+                e.emit({"k": "atom", "op": rmw_op, "out": tmp["l"], "ptr": aptr, "val": e.bitcast(self.slot(val, s), aty)})
+
+            e.if_(cond, do_atom)
+
+    def op_tt_descriptor_gather(self, op: Op):
+        (out_ty,) = op.result_types()
+        ops = [self.get(n) for n in op.operands]
+        desc, x_offsets, y_offset = ops[0], ops[1], ops[2]
+        e = self.e
+        base, shapes, strides, _ = desc.block_ptr
+        M, N = out_ty.shape[-2], out_ty.shape[-1]
+        elem = out_ty.elem
+        elem_size = BYTES[elem]
+        pad_const = const(float("nan") if (desc.pad_nan and elem in FLOATS) else 0, elem)
+        (sx, tx), = self.stage([x_offsets], 0)
+        y_off32 = e.cast(y_offset.scalar, "i32")
+
+        def per_slot(s):
+            idx = self.safe_index(out_ty.numel, s)
+            row_i = e.bin("div", idx, const(N, "i32"))
+            col_j = e.bin("rem", idx, const(N, "i32"))
+            x_coord = e.cast(e.shld(sx, tx, row_i), "i64")
+            y_coord = e.cast(e.bin("add", y_off32, col_j), "i64")
+            cond = e.valid(out_ty.numel, s)
+            in_x = e.bin("and", e.cmp("ge", x_coord, const(0, "i64")), e.cmp("lt", x_coord, shapes[0]))
+            in_y = e.bin("and", e.cmp("ge", y_coord, const(0, "i64")), e.cmp("lt", y_coord, shapes[1]))
+            cond = e.bin("and", cond, e.bin("and", in_x, in_y))
+            elem_off = e.bin("add", e.bin("mul", x_coord, strides[0]), e.bin("mul", y_coord, strides[1]))
+            if e.gx:
+                addr = e.local(e.ty_of(base))
+                e.emit({"k": "ptradd", "out": addr["l"], "p": base, "o": elem_off, "scale": elem_size})
+            else:
+                byte_off = elem_off if elem_size == 1 else e.bin("mul", elem_off, const(elem_size, "i64"))
+                addr = e.bin("add", base, e.bitcast(byte_off, "u64"))
+            out = e.local(elem)
+            e.mov(out, pad_const)
+            e.if_(cond, lambda: e.emit({"k": "ld", "out": out["l"], "ptr": addr}))
+            return out
+
+        res = self.make(out_ty, per_slot)
+        e.barrier()
+        self.bind(op, [res])
+
+    def op_tt_descriptor_scatter(self, op: Op):
+        ops = [self.get(n) for n in op.operands]
+        desc, x_offsets, y_offset, src = ops[0], ops[1], ops[2], ops[3]
+        e = self.e
+        base, shapes, strides, _ = desc.block_ptr
+        M, N = src.ty.shape[-2], src.ty.shape[-1]
+        elem_size = BYTES[desc.ty.pointee]
+        (sx, tx), = self.stage([x_offsets], 0)
+        y_off32 = e.cast(y_offset.scalar, "i32")
+        for s in range(e.slots_for(src.ty.numel)):
+            idx = self.safe_index(src.ty.numel, s)
+            row_i = e.bin("div", idx, const(N, "i32"))
+            col_j = e.bin("rem", idx, const(N, "i32"))
+            x_coord = e.cast(e.shld(sx, tx, row_i), "i64")
+            y_coord = e.cast(e.bin("add", y_off32, col_j), "i64")
+            cond = e.valid(src.ty.numel, s)
+            in_x = e.bin("and", e.cmp("ge", x_coord, const(0, "i64")), e.cmp("lt", x_coord, shapes[0]))
+            in_y = e.bin("and", e.cmp("ge", y_coord, const(0, "i64")), e.cmp("lt", y_coord, shapes[1]))
+            cond = e.bin("and", cond, e.bin("and", in_x, in_y))
+            elem_off = e.bin("add", e.bin("mul", x_coord, strides[0]), e.bin("mul", y_coord, strides[1]))
+            if e.gx:
+                addr = e.local(e.ty_of(base))
+                e.emit({"k": "ptradd", "out": addr["l"], "p": base, "o": elem_off, "scale": elem_size})
+            else:
+                byte_off = elem_off if elem_size == 1 else e.bin("mul", elem_off, const(elem_size, "i64"))
+                addr = e.bin("add", base, e.bitcast(byte_off, "u64"))
+            e.if_(cond, lambda s=s, addr=addr: e.emit({"k": "st", "ptr": addr, "val": self.slot(src, s)}))
+        e.barrier()
 
     @staticmethod
     def _parse_boundary_check(body: str) -> tuple[int, ...]:
@@ -1275,7 +1567,7 @@ class Lowering:
                 tuple(e.copy(x) for x in shapes),
                 tuple(e.copy(x) for x in strides),
                 tuple(e.copy(x) for x in offsets),
-            ))
+            ), pad_nan=v.pad_nan)
         if v.is_tensor:
             return Val(v.ty, slots=[e.copy(self.slot(v, s)) for s in range(self.nslots(v.ty))])
         return Val(v.ty, scalar=e.copy(v.scalar))
@@ -1348,7 +1640,7 @@ class Lowering:
         e.if_(done, lambda: e.emit({"k": "brk"}))
         self.env[iv_name] = Val(iv_ty, scalar=iv)
         args = [
-            Val(c.ty, slots=list(c.slots) if c.is_tensor else None, scalar=c.scalar, block_ptr=c.block_ptr)
+            Val(c.ty, slots=list(c.slots) if c.is_tensor else None, scalar=c.scalar, block_ptr=c.block_ptr, pad_nan=c.pad_nan)
             for c in carriers
         ]
         for (name, _), a in zip(pairs, args):
@@ -1523,8 +1815,33 @@ class Lowering:
     def op_tt_clampf(self, op: Op):
         (out_ty,) = op.result_types()
         e = self.e
-        fn = lambda xs: e.bin("min", e.bin("max", xs[0], xs[1]), xs[2])
+        prop_nan = "true" in (op.attr("propagateNan") or "").lower() or "all" in (op.attr("propagateNan") or "").lower()
+        if prop_nan:
+            fn = lambda xs: _minmax_nan(e, [_minmax_nan(e, [xs[0], xs[1]], "max"), xs[2]], "min")
+        else:
+            fn = lambda xs: e.bin("min", e.bin("max", xs[0], xs[1]), xs[2])
         self.bind(op, [self.elementwise(out_ty, [self.get(n) for n in op.operands[:3]], fn)])
+
+    def op_tt_elementwise_inline_asm(self, op: Op):
+        if e := self.e:
+            if e.gx:
+                raise LoweringError("inline PTX assembly is not supported on GX1 target")
+        out_tys = op.result_types()
+        if len(out_tys) != 1:
+            raise LoweringError("multi-output inline asm is not yet scalarized")
+        packed = int(op.attr("packed_element") or 1)
+        if packed != 1:
+            raise LoweringError("packed vector inline asm requires packed_element == 1")
+        raw_asm = op.strings[0][1:-1] if op.strings else ""
+        asm_code = (
+            raw_asm.replace("\\0A", "\n")
+            .replace("\\09", "\t")
+            .replace('\\"', '"')
+            .replace("\\\\", "\\")
+        )
+        (out_ty,) = out_tys
+        inputs = [self.get(n) for n in op.operands]
+        self.bind(op, [self.elementwise(out_ty, inputs, lambda xs: e.asm(asm_code, simt_type(out_ty), *xs))])
 
 
 def _bits_to_float(bits: int, elem: str) -> float:

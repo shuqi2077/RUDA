@@ -29,6 +29,10 @@ class Type:
         return self.block_shape is not None
 
     @property
+    def is_tensor_desc(self) -> bool:
+        return self.elem == "tensordesc"
+
+    @property
     def numel(self) -> int:
         n = 1
         for d in self.shape or ():
@@ -45,7 +49,7 @@ class Type:
 def parse_type(text: str) -> Type:
     text = text.strip()
     if text.startswith("tensor<") and text.endswith(">"):
-        inner = text[len("tensor<"):-1]
+        inner = split_top(text[len("tensor<"):-1])[0]
         dims = []
         while True:
             m = re.match(r"(\d+)x", inner)
@@ -55,6 +59,12 @@ def parse_type(text: str) -> Type:
             inner = inner[m.end():]
         scalar = parse_type(inner)
         return Type(tuple(dims), scalar.elem, scalar.pointee)
+    if text.startswith("!tt.tensordesc<") and text.endswith(">"):
+        inner = split_top(text[len("!tt.tensordesc<"):-1])[0]
+        target = parse_type(inner)
+        shape = target.shape if target.shape is not None else target.block_shape
+        elem = target.elem if target.shape is not None else target.pointee
+        return Type(None, "tensordesc", elem, shape)
     if text.startswith("!tt.ptr<") and text.endswith(">"):
         inner = split_top(text[len("!tt.ptr<"):-1])[0]
         target = parse_type(inner)

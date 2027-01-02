@@ -555,7 +555,7 @@ if (_graph_tp_available and hasattr(_native,'ruda_torch_tp_graph_api_version')
             ctypes.cast(_native.ruda_torch_tp_runner,ctypes.c_void_p).value,
         )
         _tp_graph_runner_available = True
-from ._graph import StaticGraph, GraphOp, GraphWorkspacePool
+from ._graph import StaticGraph, PortableStaticGraph, GraphOp, GraphWorkspacePool
 from .tp_static_graph import (
     TpGraphCommunicator,
     MultiDeviceStaticGraph,
@@ -711,6 +711,11 @@ _lora_projection_available = False
 if _training_fusion_available and hasattr(_native, 'ruda_torch_lora_projection_api_version'):
     _native.ruda_torch_lora_projection_api_version.restype = ctypes.c_uint32
     _lora_projection_available = _native.ruda_torch_lora_projection_api_version() == 1
+from ._autograd_mode import (
+    higher_order_autograd,
+    is_higher_order_autograd_enabled,
+    set_higher_order_autograd,
+)
 from .training import LayerNorm, layer_norm, RMSNorm, rms_norm, silu_mul, AdamW, GradScaler
 from . import _fused_training_ops
 from .fused_cross_entropy import cross_entropy
@@ -975,12 +980,34 @@ from .perfetto import (
     PerfettoProfiler,
     merge_ruccl_traces_to_perfetto,
 )
+from ._decomp_dispatch import (
+    decomposed_aten_ops,
+    fallback_mode,
+    fallback_stats,
+    get_fallback_mode,
+    install_aten_decompositions as _install_aten_decompositions,
+    reset_fallback_stats,
+    set_fallback_mode,
+)
+from .ext_bridge import (
+    CudaExtensionBridgeMode,
+    bridge_cuda_module,
+    disable_cuda_op_bridge,
+    ecosystem_shims,
+    enable_cuda_op_bridge,
+    install_ecosystem_shims,
+    is_cuda_op_bridge_enabled,
+    is_ecosystem_shims_installed,
+    uninstall_ecosystem_shims,
+    wrap_cuda_extension,
+)
 
 _install_tensor_interop_hooks(
     c_ext=_C,
     physical_ordinal_fn=_physical_cuda_ordinal,
     synchronize_fn=synchronize,
 )
+_decomposed_aten_count = _install_aten_decompositions(_C)
 
 if os.environ.get("RUDA_TORCH_TRANSFER_CUDA", "").strip().lower() in ("1", "true", "yes", "on"):
     transfer_to_ruda()

@@ -50,7 +50,7 @@ def _tensor(x: torch.Tensor, name: str):
 
 class _RMSNorm(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, epsilon, round_normalized):
+    def forward(ctx, x, weight, epsilon, round_normalized, higher_order=False):
         _native()
         if round_normalized:
             from . import _training_fusion_available
@@ -59,35 +59,55 @@ class _RMSNorm(torch.autograd.Function):
         from ._fused_training_ops import rms_forward
         y, stats = rms_forward(x, weight, epsilon, round_normalized)
         ctx.round_normalized = round_normalized
+        ctx.epsilon = epsilon
+        ctx.higher_order = bool(higher_order)
+        ctx.has_weight = weight is not None
         ctx.save_for_backward(x, weight, stats)
         ctx.set_materialize_grads(False)
         return y
 
     @staticmethod
     def backward(ctx, dy):
-        if torch.is_grad_enabled():
-            raise RuntimeError("RUDA fused RMSNorm supports first-order gradients only; create_graph is unsupported")
         if dy is None:
-            return None, None, None, None
+            return None, None, None, None, None
         x, weight, stats = ctx.saved_tensors
+        if torch.is_grad_enabled():
+            from ._autograd_mode import is_higher_order_autograd_enabled
+            if not (ctx.higher_order or is_higher_order_autograd_enabled()):
+                raise RuntimeError("RUDA fused RMSNorm supports first-order gradients only; pass higher_order=True or use ruda_torch.higher_order_autograd()")
+            xl = x.detach().requires_grad_(bool(ctx.needs_input_grad[0]))
+            wl = weight.detach().requires_grad_(bool(ctx.has_weight and ctx.needs_input_grad[1])) if ctx.has_weight else None
+            xf = xl.float()
+            inv = torch.rsqrt((xf * xf).mean(-1, keepdim=True) + ctx.epsilon)
+            normed = (xf * inv).to(xl.dtype).float() if ctx.round_normalized else (xf * inv)
+            out = (normed if wl is None else normed * wl.float()).to(xl.dtype)
+            targets = [t for t in (xl if ctx.needs_input_grad[0] else None,
+                                   wl if (wl is not None and ctx.needs_input_grad[1]) else None) if t is not None]
+            if not targets:
+                return None, None, None, None, None
+            grads = iter(torch.autograd.grad(out, targets, dy, create_graph=True))
+            dx = next(grads) if ctx.needs_input_grad[0] else None
+            dw = next(grads) if (wl is not None and ctx.needs_input_grad[1]) else None
+            return dx, dw, None, None, None
         from ._fused_training_ops import rms_backward
         dx, dw = rms_backward(x, weight, dy.contiguous(), stats,
             ctx.needs_input_grad[0], weight is not None and ctx.needs_input_grad[1], ctx.round_normalized)
-        return dx, dw, None, None
+        return dx, dw, None, None, None
 
 
 def rms_norm(x: torch.Tensor, weight: torch.Tensor | None = None, *, eps: float | None = None,
-             round_normalized: bool = False):
+             round_normalized: bool = False, higher_order: bool = False):
     """Last-axis RMSNorm, input-dtype output, FP32 statistics and optional FP32 weight.
 
     Saves input, weight and one FP32 statistic per row, not normalized activations.
-    Supports first-order backward only; this is not aten's mixed-dtype contract.
+    Supports first-order fused backward by default, and Nth-order autograd when
+    ``higher_order=True`` or inside :func:`ruda_torch.higher_order_autograd`.
     round_normalized preserves HF's cast-before-affine storage boundary and
     its backward rounding; that mode requires matching input/weight dtypes.
     """
     _tensor(x, 'input')
-    if type(round_normalized) is not bool:
-        raise TypeError('round_normalized must be a boolean')
+    if type(round_normalized) is not bool or type(higher_order) is not bool:
+        raise TypeError('RMSNorm flags must be booleans')
     if x.ndim == 0 or x.shape[-1] == 0:
         raise ValueError('RMSNorm requires a positive last dimension')
     if weight is not None:
@@ -97,17 +117,18 @@ def rms_norm(x: torch.Tensor, weight: torch.Tensor | None = None, *, eps: float 
         if round_normalized and weight.dtype != x.dtype:
             raise ValueError('HF RMSNorm fusion requires matching input/weight dtypes')
     epsilon = torch.finfo(x.dtype).eps if eps is None else _f32(eps, 'eps', positive=True)
-    return _RMSNorm.apply(x, weight, epsilon, round_normalized)
+    return _RMSNorm.apply(x, weight, epsilon, round_normalized, higher_order)
 
 
 class RMSNorm(torch.nn.Module):
     """Trainable last-axis normalization. CPU construction is allowed; forward requires RUDA."""
-    def __init__(self, width: int, *, eps=1e-5, elementwise_affine=True, device=None, dtype=None):
+    def __init__(self, width: int, *, eps=1e-5, elementwise_affine=True, higher_order=False, device=None, dtype=None):
         super().__init__()
         if isinstance(width, bool) or not isinstance(width, int) or width <= 0:
             raise ValueError('width must be a positive integer')
         self.width = width
         self.eps = None if eps is None else _f32(eps, 'eps', positive=True)
+        self.higher_order = bool(higher_order)
         if elementwise_affine:
             self.weight = torch.nn.Parameter(torch.ones(width, device=device, dtype=dtype or torch.float32))
         else:
@@ -116,17 +137,19 @@ class RMSNorm(torch.nn.Module):
     def forward(self, x):
         if x.ndim == 0 or x.shape[-1] != self.width:
             raise ValueError('RMSNorm input width mismatch')
-        return rms_norm(x, self.weight, eps=self.eps)
+        return rms_norm(x, self.weight, eps=self.eps, higher_order=self.higher_order)
 
 
 
 class _LayerNorm(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, bias, epsilon):
+    def forward(ctx, x, weight, bias, epsilon, higher_order=False):
         _native()
         from ._fused_training_ops import layer_forward
         y, mean, rstd = layer_forward(x, weight, bias, epsilon)
         ctx.save_for_backward(x, weight, bias, mean, rstd)
+        ctx.epsilon = epsilon
+        ctx.higher_order = bool(higher_order)
         ctx.has_weight = weight is not None
         ctx.has_bias = bias is not None
         ctx.set_materialize_grads(False)
@@ -134,23 +157,50 @@ class _LayerNorm(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
-        if torch.is_grad_enabled():
-            raise RuntimeError('RUDA fused LayerNorm supports first-order gradients only; create_graph is unsupported')
         if dy is None:
-            return None, None, None, None
+            return None, None, None, None, None
         x, weight, bias, mean, rstd = ctx.saved_tensors
+        if torch.is_grad_enabled():
+            from ._autograd_mode import is_higher_order_autograd_enabled
+            if not (ctx.higher_order or is_higher_order_autograd_enabled()):
+                raise RuntimeError('RUDA fused LayerNorm supports first-order gradients only; pass higher_order=True or use ruda_torch.higher_order_autograd()')
+            xl = x.detach().requires_grad_(bool(ctx.needs_input_grad[0]))
+            wl = weight.detach().requires_grad_(bool(ctx.has_weight and ctx.needs_input_grad[1])) if ctx.has_weight else None
+            bl = bias.detach().requires_grad_(bool(ctx.has_bias and ctx.needs_input_grad[2])) if ctx.has_bias else None
+            xf = xl.float()
+            mu = xf.mean(-1, keepdim=True)
+            centered = xf - mu
+            inv = torch.rsqrt((centered * centered).mean(-1, keepdim=True) + ctx.epsilon)
+            out = centered * inv
+            if wl is not None:
+                out = out * wl.float()
+            if bl is not None:
+                out = out + bl.float()
+            out = out.to(xl.dtype)
+            targets = [t for t in (xl if ctx.needs_input_grad[0] else None,
+                                   wl if (wl is not None and ctx.needs_input_grad[1]) else None,
+                                   bl if (bl is not None and ctx.needs_input_grad[2]) else None) if t is not None]
+            if not targets:
+                return None, None, None, None, None
+            grads = iter(torch.autograd.grad(out, targets, dy, create_graph=True))
+            dx = next(grads) if ctx.needs_input_grad[0] else None
+            dw = next(grads) if (wl is not None and ctx.needs_input_grad[1]) else None
+            db = next(grads) if (bl is not None and ctx.needs_input_grad[2]) else None
+            return dx, dw, db, None, None
         from ._fused_training_ops import layer_backward
         dx, dw, db = layer_backward(
             x, weight if ctx.has_weight else None, bias if ctx.has_bias else None,
             dy.contiguous(), mean, rstd,
             ctx.needs_input_grad[0], ctx.has_weight and ctx.needs_input_grad[1],
             ctx.has_bias and ctx.needs_input_grad[2])
-        return dx, dw, db, None
+        return dx, dw, db, None, None
 
 
-def layer_norm(x: torch.Tensor, weight: torch.Tensor | None = None, bias: torch.Tensor | None = None, *, eps: float = 1e-5):
+def layer_norm(x: torch.Tensor, weight: torch.Tensor | None = None, bias: torch.Tensor | None = None, *, eps: float = 1e-5, higher_order: bool = False):
     """Trainable last-axis LayerNorm with FP32 mean/rstd and fused first-order backward."""
     _tensor(x, 'input')
+    if type(higher_order) is not bool:
+        raise TypeError('higher_order must be a boolean')
     if x.ndim == 0 or x.shape[-1] == 0:
         raise ValueError('LayerNorm requires a positive last dimension')
     for value, name in ((weight, 'weight'), (bias, 'bias')):
@@ -159,17 +209,18 @@ def layer_norm(x: torch.Tensor, weight: torch.Tensor | None = None, bias: torch.
             if value.shape != (x.shape[-1],) or value.device != x.device or value.dtype not in (x.dtype, torch.float32):
                 raise ValueError(f'LayerNorm {name} must match width/device and be input dtype or FP32')
     epsilon = _f32(eps, 'eps', positive=True)
-    return _LayerNorm.apply(x, weight, bias, epsilon)
+    return _LayerNorm.apply(x, weight, bias, epsilon, higher_order)
 
 
 class LayerNorm(torch.nn.Module):
     """Native last-axis LayerNorm for RUDA training; affine parameters default to FP32."""
-    def __init__(self, width: int, *, eps=1e-5, elementwise_affine=True, bias=True, device=None, dtype=None):
+    def __init__(self, width: int, *, eps=1e-5, elementwise_affine=True, bias=True, higher_order=False, device=None, dtype=None):
         super().__init__()
         if isinstance(width, bool) or not isinstance(width, int) or width <= 0:
             raise ValueError('width must be a positive integer')
         self.width = width
         self.eps = _f32(eps, 'eps', positive=True)
+        self.higher_order = bool(higher_order)
         affine_dtype = dtype or torch.float32
         if elementwise_affine:
             self.weight = torch.nn.Parameter(torch.ones(width, device=device, dtype=affine_dtype))
@@ -184,13 +235,14 @@ class LayerNorm(torch.nn.Module):
     def forward(self, x):
         if x.ndim == 0 or x.shape[-1] != self.width:
             raise ValueError('LayerNorm input width mismatch')
-        return layer_norm(x, self.weight, self.bias, eps=self.eps)
+        return layer_norm(x, self.weight, self.bias, eps=self.eps, higher_order=self.higher_order)
 
 
 class _SiluMul(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, gate, up):
+    def forward(ctx, gate, up, higher_order=False):
         ctx.save_for_backward(gate, up)
+        ctx.higher_order = bool(higher_order)
         ctx.set_materialize_grads(False)
         _native()
         from ._fused_training_ops import silu_forward
@@ -198,21 +250,39 @@ class _SiluMul(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
-        if torch.is_grad_enabled():
-            raise RuntimeError('RUDA fused SiLU-mul supports first-order gradients only')
         if dy is None:
-            return None, None
+            return None, None, None
         gate, up = ctx.saved_tensors
+        if torch.is_grad_enabled():
+            from ._autograd_mode import is_higher_order_autograd_enabled
+            if not (ctx.higher_order or is_higher_order_autograd_enabled()):
+                raise RuntimeError('RUDA fused SiLU-mul supports first-order gradients only; pass higher_order=True or use ruda_torch.higher_order_autograd()')
+            gl = gate.detach().requires_grad_(bool(ctx.needs_input_grad[0]))
+            ul = up.detach().requires_grad_(bool(ctx.needs_input_grad[1]))
+            gf = gl.float()
+            act = (gf / (1.0 + (-gf).exp())).to(gl.dtype)
+            out = (act.float() * ul.float()).to(gl.dtype)
+            targets = [t for t in (gl if ctx.needs_input_grad[0] else None,
+                                   ul if ctx.needs_input_grad[1] else None) if t is not None]
+            if not targets:
+                return None, None, None
+            grads = iter(torch.autograd.grad(out, targets, dy, create_graph=True))
+            dg = next(grads) if ctx.needs_input_grad[0] else None
+            du = next(grads) if ctx.needs_input_grad[1] else None
+            return dg, du, None
         from ._fused_training_ops import silu_backward
-        return silu_backward(gate, up, dy.contiguous(), *ctx.needs_input_grad)
+        dg, du = silu_backward(gate, up, dy.contiguous(), *ctx.needs_input_grad[:2])
+        return dg, du, None
 
 
-def silu_mul(gate: torch.Tensor, up: torch.Tensor):
+def silu_mul(gate: torch.Tensor, up: torch.Tensor, *, higher_order: bool = False):
     """Differentiable fused SiLU(gate)*up, preserving low-precision storage boundaries."""
     _tensor(gate, 'gate'); _tensor(up, 'up')
+    if type(higher_order) is not bool:
+        raise TypeError('higher_order must be a boolean')
     if gate.shape != up.shape or gate.dtype != up.dtype or gate.device != up.device:
         raise ValueError('SiLU-mul requires matching shapes, dtypes and devices, without broadcasting')
-    return _SiluMul.apply(gate, up)
+    return _SiluMul.apply(gate, up, higher_order)
 
 
 def _no_overlap(tensors: Iterable[torch.Tensor]):

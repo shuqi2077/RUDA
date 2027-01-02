@@ -22,6 +22,7 @@ ruLLM 提供模型加载、分词、带缓存的自回归生成和请求调度�
 
 | 模型／输入 | 加载入口 |
 | --- | --- |
+| 通用稠密 CausalLM（`llama`、`mistral`、`ministral`、`qwen2`、`qwen3`、`gemma`、`gemma2`、`gemma3_text`、`phi`、`phi3`、`glm4`、`internlm2`、`starcoder2`） | `load_huggingface_universal_pipeline::<B>` / `load_huggingface_universal_causal_lm::<B>` |
 | 非量化 Llama 文本 | `load_huggingface_llama_pipeline::<B>` |
 | 非量化 Qwen2／Qwen2.5 文本 | `load_huggingface_qwen2_pipeline::<B>` |
 | AWQ GEMM INT4 Qwen2／Qwen2.5 | `load_huggingface_awq_qwen2_pipeline::<R>` |
@@ -108,7 +109,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-`render_chat` 处理 Qwen2／Qwen2.5 的纯文本 ChatML 消息，第二个参数 `true` 添加 assistant 生成前缀。角色还可以是 `System`、`Assistant`；消息按会话顺序传入。该入口不接收工具调用消息。
+`render_chat` 处理 Qwen2／Qwen2.5 的纯文本 ChatML 消息，第二个参数 `true` 添加 assistant 生成前缀。角色还可以是 `System`、`Assistant`；消息按会话顺序传入。如需结构化工具调用（`<tools>` 函数签名注入、`<tool_call>` 解析以及 `<tool_response>` 多轮对话，覆盖 ChatML、Llama 3、Gemma、Mistral 与 Phi-3/4 模板），请使用 `HuggingFaceQwen2Pipeline::generate_chat_with_tools` 或 `UniversalCausalPipeline::generate_chat`（底层由 `render_chat_with_tools` 与 `parse_chat_tool_calls` 提供支持）。
 
 `generate_text` 的两个布尔参数依次是 `add_special_tokens` 和 `skip_special_tokens`。已经渲染 ChatML 时不重复添加特殊 token；解码时可跳过特殊 token。`generated_text` 只含新增回复，`text` 包含提示及回复。
 

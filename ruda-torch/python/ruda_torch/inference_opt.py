@@ -56,6 +56,7 @@ class OptimizationReport:
     packed_qkv_attentions: int = 0
     fast_sdpa_modules: int = 0
     causal_mask_bypass_models: int = 0
+    packed_linear_auto_tc: int = 0
 
 
 _FLOAT_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
@@ -3680,6 +3681,13 @@ def optimize_transformers_inference(
 
     if chunk_kv_cache:
         report.chunked_kv_cache = _install_chunked_dynamic_cache()
+
+    from .packed_quantization import PackedLinear
+
+    for mod in model.modules():
+        if isinstance(mod, PackedLinear) and mod.strategy == "scalar" and getattr(mod, "_runtime_strategy", None) is None:
+            mod._runtime_strategy = "auto"
+            report.packed_linear_auto_tc += 1
 
     if fuse_sparse_decode and hasattr(model, "_uocr_generate"):
         _install_vision_projector_drain_hook(model)
