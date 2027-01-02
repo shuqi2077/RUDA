@@ -17,14 +17,20 @@ compile_error!(
      backend-metal (Apple platforms), backend-wgpu, or backend-cpu"
 );
 
+#[allow(unused_imports)]
 use ruda::runtime::{
     client::ComputeClient,
     memory_management::MemoryResourcePin,
-    server::{Handle, ServerError},
-    storage::BindingResource,
+    server::{ComputeServer, Handle, ServerError},
+    storage::{ComputeStorage, ManagedResource},
 };
+#[allow(unused_imports)]
 use ruda_core::{backtrace::BackTrace, future::block_on};
 use ruda_kernel::dsl::Runtime;
+
+pub(crate) type ActiveManagedResource = ManagedResource<
+    <<<ActiveRuntime as Runtime>::Server as ComputeServer>::Storage as ComputeStorage>::Resource,
+>;
 
 // ============================================================================
 // 1. Primary Runtime & DLPack Device Type Selection
@@ -58,7 +64,7 @@ mod selected {
     }
 
     pub(crate) fn extract_resource_address(
-        resource: &BindingResource<ActiveRuntime>,
+        resource: &ActiveManagedResource,
     ) -> (u64, Option<MemoryResourcePin>) {
         let inner = resource.resource();
         (inner.ptr, inner.address_pin())
@@ -102,7 +108,7 @@ mod selected {
     }
 
     pub(crate) fn extract_resource_address(
-        resource: &BindingResource<ActiveRuntime>,
+        resource: &ActiveManagedResource,
     ) -> (u64, Option<MemoryResourcePin>) {
         let inner = resource.resource();
         (inner.ptr as usize as u64, inner.address_pin())
@@ -151,7 +157,7 @@ mod selected {
     }
 
     pub(crate) fn extract_resource_address(
-        resource: &BindingResource<ActiveRuntime>,
+        resource: &ActiveManagedResource,
     ) -> (u64, Option<MemoryResourcePin>) {
         let inner = resource.resource();
         (inner.unified_address(), inner.address_pin())
@@ -204,7 +210,7 @@ mod selected {
     }
 
     pub(crate) fn extract_resource_address(
-        resource: &BindingResource<ActiveRuntime>,
+        resource: &ActiveManagedResource,
     ) -> (u64, Option<MemoryResourcePin>) {
         let inner = resource.resource();
         let stride = inner.size.max(256).next_multiple_of(256);
@@ -251,7 +257,7 @@ mod selected {
     }
 
     pub(crate) fn extract_resource_address(
-        resource: &BindingResource<ActiveRuntime>,
+        resource: &ActiveManagedResource,
     ) -> (u64, Option<MemoryResourcePin>) {
         let inner = resource.resource();
         let (ptr, _) = inner.get_write_ptr_and_length();
@@ -274,6 +280,7 @@ mod selected {
     }
 }
 
+#[allow(unused_imports)]
 pub(crate) use selected::{
     ActiveDevice, ActiveRuntime, BACKEND_NAME_CSTR, DLPACK_DEVICE_TYPE, ENV_DEVICE_VAR,
     default_device, device_for_physical, enumerate_ordinals, extract_resource_address,
@@ -744,6 +751,65 @@ pub(crate) mod graph {
 
         pub(crate) fn edge_count(&self) -> usize {
             self.nodes.len().saturating_sub(1)
+        }
+
+        pub(crate) unsafe fn update_node(
+            &mut self,
+            index: usize,
+            node: PreparedKernel<ActiveRuntime>,
+        ) -> Result<(), ServerError> {
+            if self.closed {
+                return Err(ServerError::Generic {
+                    reason: "graph is already closed".into(),
+                    backtrace: BackTrace::capture(),
+                });
+            }
+            if index >= self.nodes.len() {
+                return Err(ServerError::Generic {
+                    reason: "graph node out of range".into(),
+                    backtrace: BackTrace::capture(),
+                });
+            }
+            let (task, count, arguments, origin) = node.into_parts();
+            if !self.client.same_execution_queue(&origin) {
+                return Err(ServerError::Generic {
+                    reason: "updated graph node belongs to a different device/queue".into(),
+                    backtrace: BackTrace::capture(),
+                });
+            }
+            self.nodes[index] = PortableNode {
+                task: Arc::new(task),
+                count,
+                arguments,
+            };
+            Ok(())
+        }
+
+        pub(crate) unsafe fn update_and_replay(
+            &mut self,
+            index: usize,
+            node: PreparedKernel<ActiveRuntime>,
+        ) -> Result<(), ServerError> {
+            unsafe { self.update_node(index, node) }?;
+            self.replay()
+        }
+
+        pub(crate) unsafe fn update_nodes(
+            &mut self,
+            nodes: Vec<(usize, PreparedKernel<ActiveRuntime>)>,
+        ) -> Result<(), ServerError> {
+            for (index, node) in nodes {
+                unsafe { self.update_node(index, node) }?;
+            }
+            Ok(())
+        }
+
+        pub(crate) unsafe fn update_nodes_and_replay(
+            &mut self,
+            nodes: Vec<(usize, PreparedKernel<ActiveRuntime>)>,
+        ) -> Result<(), ServerError> {
+            unsafe { self.update_nodes(nodes) }?;
+            self.replay()
         }
 
         pub(crate) fn replay(&mut self) -> Result<(), ServerError> {

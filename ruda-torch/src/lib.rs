@@ -348,6 +348,10 @@ fn physical_cuda_ordinal(logical: usize) -> usize {
     ordinals[logical]
 }
 
+fn cuda_device() -> backend_runtime::ActiveDevice {
+    backend_runtime::device_for_physical(physical_cuda_ordinal(current_device_ordinal()))
+}
+
 fn client_for(logical: usize) -> ComputeClient<CudaRuntime> {
     let phys = physical_cuda_ordinal(logical);
     let mut c = CLIENTS.with(|slots| {
