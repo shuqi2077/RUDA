@@ -3,7 +3,7 @@
 ![Rust](https://img.shields.io/badge/Rust-2024_Edition-orange?logo=rust&logoColor=white)
 [![Release](https://img.shields.io/github/v/release/shuqi2077/RUDA?color=brightgreen)](https://github.com/shuqi2077/RUDA/releases/tag/v0.4.0)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/shuqi2077/RUDA/blob/main/examples/notebooks/ruda_colab_quickstart.ipynb)
-[![License: Apache-2.0 (No-Claude)](https://img.shields.io/badge/License-Apache--2.0_(No--Claude)-blue.svg)](../../LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](../../LICENSE)
 
 [English](../../README.md) | **简体中文** | [日本語](../ja/project.md) | [Deutsch](../de/project.md) | [Русский](../ru/project.md)
 
@@ -134,4 +134,4 @@ cargo run --release --locked -p ruda-llm --features nvidia-ptx --example qwen35_
 
 第三方致谢与上游版权声明（含 CubeCL、Burn、FlashInfer、SageAttention 与 Reference-LAPACK）见 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。
 
-项目自身有权授权的 Ruda 原创软件代码采用 [Apache 2.0 + NO CLAUDE License (ApacheNC-2.0)](../../LICENSE)。第三方文件继续适用其原有许可；迁入组件中的 `MIT OR Apache-2.0` 声明不会被根许可证覆盖。
+项目自身有权授权的 Ruda 原创软件代码采用 [Apache License 2.0](../../LICENSE)。第三方文件继续适用其原有许可；迁入组件中的 `MIT OR Apache-2.0` 声明不会被根许可证覆盖。

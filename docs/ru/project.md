@@ -1,7 +1,7 @@
 # Ruda — высокопроизводительные вычисления на Rust
 
 ![Rust](https://img.shields.io/badge/Rust-2024_Edition-orange?logo=rust&logoColor=white)
-[![License: Apache-2.0 (No-Claude)](https://img.shields.io/badge/License-Apache--2.0_(No--Claude)-blue.svg)](../../LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](../../LICENSE)
 ![Язык](https://img.shields.io/github/languages/top/shuqi2077/RUDA)
 ![Форки](https://img.shields.io/github/forks/shuqi2077/RUDA?style=flat)
 ![Задачи](https://img.shields.io/github/issues/shuqi2077/RUDA)
@@ -133,4 +133,4 @@ print((x + x).cpu())
 
 [Уведомления о сторонних компонентах](../../THIRD_PARTY_NOTICES.md)
 
-Оригинальный программный код Ruda, который проект вправе лицензировать, доступен по лицензии [Apache 2.0 + NO CLAUDE License (ApacheNC-2.0)](../../LICENSE). Сторонние файлы сохраняют исходные лицензии; корневая лицензия не отменяет декларации `MIT OR Apache-2.0` в перенесённых компонентах.
+Оригинальный программный код Ruda, который проект вправе лицензировать, доступен по лицензии [Apache License 2.0](../../LICENSE). Сторонние файлы сохраняют исходные лицензии; корневая лицензия не отменяет декларации `MIT OR Apache-2.0` в перенесённых компонентах.

@@ -3,7 +3,7 @@ name = "ruSPARSE"
 version.workspace = true
 edition.workspace = true
 description = "Ruda's sparse-computing library, reusing shared tensors, runtimes, and device backends."
-license-file = "LICENSE"
+license = "Apache-2.0"
 repository = "https://github.com/shuqi2077/RUDA"
 
 [lib]

@@ -3,7 +3,7 @@ name = "ruda-runtime"
 version = "0.1.38"
 readme = "README.md"
 description = "Ruda portable host runtime."
-license-file = "../LICENSE"
+license = "Apache-2.0"
 repository = "https://github.com/shuqi2077/RUDA"
 
 [features]

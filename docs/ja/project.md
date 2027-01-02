@@ -1,7 +1,7 @@
 # Ruda — Rust 高性能計算
 
 ![Rust](https://img.shields.io/badge/Rust-2024_Edition-orange?logo=rust&logoColor=white)
-[![License: Apache-2.0 (No-Claude)](https://img.shields.io/badge/License-Apache--2.0_(No--Claude)-blue.svg)](../../LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](../../LICENSE)
 ![言語](https://img.shields.io/github/languages/top/shuqi2077/RUDA)
 ![フォーク](https://img.shields.io/github/forks/shuqi2077/RUDA?style=flat)
 ![Issue](https://img.shields.io/github/issues/shuqi2077/RUDA)
@@ -133,4 +133,4 @@ Rust、GPU カーネル、コンパイラ、高性能計算に関心のある方
 
 [サードパーティに関する通知](../../THIRD_PARTY_NOTICES.md)
 
-プロジェクトがライセンスを付与する権利を持つ Ruda 独自のソフトウェアコードは、[Apache 2.0 + NO CLAUDE License (ApacheNC-2.0)](../../LICENSE) で提供されます。サードパーティのファイルには元のライセンスが適用され、ルートのライセンスは移行されたコンポーネントの `MIT OR Apache-2.0` 宣言を上書きしません。
+プロジェクトがライセンスを付与する権利を持つ Ruda 独自のソフトウェアコードは、[Apache License 2.0](../../LICENSE) で提供されます。サードパーティのファイルには元のライセンスが適用され、ルートのライセンスは移行されたコンポーネントの `MIT OR Apache-2.0` 宣言を上書きしません。

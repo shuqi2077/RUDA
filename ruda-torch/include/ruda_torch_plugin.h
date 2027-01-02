@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-ApacheNC-2.0
+// SPDX-License-Identifier: Apache-2.0
 // Public C plugin contract for external RUDA PyTorch hardware backends (`ruda_torch`).
 //
 // An external hardware runtime (such as `rust-ascend` or a custom accelerator driver)

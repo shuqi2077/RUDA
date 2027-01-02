@@ -3,7 +3,7 @@ name = "ruda-triton"
 version = "0.1.0"
 edition.workspace = true
 description = "Triton backend for Ruda: SIMT kernel description to Ruda IR and direct PTX."
-license-file = "../LICENSE"
+license = "Apache-2.0"
 repository = "https://github.com/shuqi2077/RUDA"
 publish = false
 

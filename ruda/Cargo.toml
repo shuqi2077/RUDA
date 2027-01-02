@@ -4,7 +4,7 @@ version = "0.1.67"
 edition.workspace = true
 readme = "README.md"
 description = "Ruda GPU kernel API and portable runtime with CUDA, HIP and WGPU backends."
-license-file = "../LICENSE"
+license = "Apache-2.0"
 repository = "https://github.com/shuqi2077/RUDA"
 
 [features]

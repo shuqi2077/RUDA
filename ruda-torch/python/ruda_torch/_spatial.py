@@ -139,13 +139,28 @@ def _try_direct_gemm_conv2d(a, weight, bias, shape, stride, padding, dilation, g
     return y_2d.reshape(n, oh, ow, oc).permute(0, 3, 1, 2).contiguous(memory_format=out_fmt)
 
 
-def _im2col_conv2d_config():
+def _im2col_conv2d_config(a=None):
     mode = os.environ.get("RUDA_TORCH_CONV_IM2COL", "auto").strip().lower()
     if mode in ("0", "false", "no", "off"):
         return None, 0
+    forced = mode in ("1", "true", "yes", "on", "all", "force")
+    if not forced and a is not None:
+        from .math_backend import _nvidia
+        pkg = sys.modules.get(__package__)
+        if not _nvidia() and getattr(pkg, "active_backend", lambda: "cuda")() == "cuda":
+            get_cap = getattr(pkg, "get_device_capability", None)
+            if callable(get_cap):
+                try:
+                    major, _ = get_cap(a.device)
+                    # Pre-Ampere (SM70/SM75) lacks cp.async/mma.m16n8k16 in pure-Rust ruBLAS;
+                    # keep fused implicit-GEMM spatial_gemm unless math_backend("nvidia") is active.
+                    if major < 8:
+                        return None, 0
+                except Exception:
+                    pass
     eligible_dtypes = (
         (torch.float16, torch.bfloat16, torch.float32)
-        if mode in ("1", "true", "yes", "on", "all")
+        if forced
         else (torch.float16, torch.bfloat16)
     )
     try:
@@ -156,12 +171,61 @@ def _im2col_conv2d_config():
     return eligible_dtypes, max_bytes
 
 
+def _pack_nhwc_cols_from_nhwc(a_nhwc, kh, kw, stride, padding, dilation, oh, ow):
+    """Pack contiguous NHWC [cn, h, w, ic] into contiguous [cn * oh * ow, kh * kw * ic]."""
+    cn, h, w, ic = a_nhwc.shape
+    sh, sw = stride
+    ph, pw = padding
+    dh, dw_dil = dilation
+    h_pad = h + 2 * ph
+    w_pad = w + 2 * pw
+    if ph == 0 and pw == 0:
+        a_pad = a_nhwc if a_nhwc.is_contiguous() else a_nhwc.contiguous()
+    else:
+        src = a_nhwc if a_nhwc.is_contiguous() else a_nhwc.contiguous()
+        a_pad = torch.zeros((cn, h_pad, w_pad, ic), device=a_nhwc.device, dtype=a_nhwc.dtype)
+        a_pad[:, ph : ph + h, pw : pw + w, :].copy_(src)
+
+    base_off = a_pad.storage_offset()
+    s_n = h_pad * w_pad * ic
+    s_h = w_pad * ic
+    if dw_dil == 1:
+        cols_buf = torch.empty((cn, oh, ow, kh, kw * ic), device=a_nhwc.device, dtype=a_nhwc.dtype)
+        for ky in range(kh):
+            row_view = torch.as_strided(
+                a_pad,
+                size=(cn, oh, ow, kw * ic),
+                stride=(s_n, sh * s_h, sw * ic, 1),
+                storage_offset=base_off + (ky * dh) * s_h,
+            )
+            cols_buf[:, :, :, ky, :].copy_(row_view)
+    else:
+        cols_buf = torch.empty((cn, oh, ow, kh, kw, ic), device=a_nhwc.device, dtype=a_nhwc.dtype)
+        for ky in range(kh):
+            for kx in range(kw):
+                tap_view = torch.as_strided(
+                    a_pad,
+                    size=(cn, oh, ow, ic),
+                    stride=(s_n, sh * s_h, sw * ic, 1),
+                    storage_offset=base_off + ((ky * dh) * w_pad + (kx * dw_dil)) * ic,
+                )
+                cols_buf[:, :, :, ky, kx, :].copy_(tap_view)
+    return cols_buf.view(cn * oh * ow, kh * kw * ic)
+
+
+def _pack_nhwc_cols(a_slice, kh, kw, stride, padding, dilation, oh, ow):
+    """Pack NCHW [cn, ic, h, w] into contiguous [cn * oh * ow, kh * kw * ic]."""
+    return _pack_nhwc_cols_from_nhwc(
+        a_slice.permute(0, 2, 3, 1), kh, kw, stride, padding, dilation, oh, ow
+    )
+
+
 def _try_im2col_gemm_conv2d(a, weight, bias, shape, stride, padding, dilation, groups):
     """General 2D Conv (3x3, 5x5, strided, dilated, grouped) via native GPU im2col + ruBLAS Tensor Core GEMM."""
     pkg = sys.modules.get(__package__)
     if not getattr(pkg, "_scientific_available", False):
         return None
-    eligible_dtypes, max_bytes = _im2col_conv2d_config()
+    eligible_dtypes, max_bytes = _im2col_conv2d_config(a)
     if eligible_dtypes is None or max_bytes <= 0:
         return None
     if (
@@ -208,17 +272,25 @@ def _try_im2col_gemm_conv2d(a, weight, bias, shape, stride, padding, dilation, g
     )
     im2col_params = (kh, kw, dilation[0], dilation[1], padding[0], padding[1], stride[0], stride[1])
     out_fmt = suggest_memory_format(a)
+    use_nhwc_pack = groups == 1 and kh * kw <= 25
 
-    if groups == 1:
-        w_t = weight.contiguous().reshape(oc, k_dim).t()
+    if use_nhwc_pack:
+        w_t = weight.permute(2, 3, 1, 0).contiguous().reshape(k_dim, oc)
+        bias_c = bias.contiguous() if bias is not None else None
+    elif groups == 1:
+        w_t = weight.contiguous().reshape(oc, k_dim).t().contiguous()
         bias_c = bias.contiguous() if bias is not None else None
     else:
         oc_g = oc // groups
-        w_g = weight.contiguous().reshape(groups, oc_g, k_dim).transpose(1, 2)
+        w_g = weight.contiguous().reshape(groups, oc_g, k_dim).transpose(1, 2).contiguous()
         bias_c = bias.view(1, oc, 1, 1) if bias is not None else None
 
     def _run_chunk(a_slice):
         cn = a_slice.shape[0]
+        if use_nhwc_pack:
+            cols_2d = _pack_nhwc_cols(a_slice, kh, kw, stride, padding, dilation, oh, ow)
+            y_2d = addmm(bias_c, cols_2d, w_t) if bias_c is not None else mm(cols_2d, w_t)
+            return y_2d.reshape(cn, oh, ow, oc).permute(0, 3, 1, 2)
         a_c = a_slice.contiguous()
         cols = torch.empty((cn, ic * kh * kw, spatial_out), device=a.device, dtype=a.dtype)
         _C.scientific_call(335, [a_c, cols], im2col_params, [])
@@ -251,7 +323,7 @@ def _try_im2col_gemm_conv2d_backward(grad, a, weight, shape, stride, padding, di
     pkg = sys.modules.get(__package__)
     if not getattr(pkg, "_scientific_available", False):
         return None
-    eligible_dtypes, max_bytes = _im2col_conv2d_config()
+    eligible_dtypes, max_bytes = _im2col_conv2d_config(a)
     if eligible_dtypes is None or max_bytes <= 0:
         return None
     if (
@@ -299,7 +371,7 @@ def _try_im2col_gemm_conv2d_backward(grad, a, weight, shape, stride, padding, di
         if output_mask[1]:
             x_2d = a.permute(0, 2, 3, 1).contiguous().reshape(n * spatial_out, ic)
             dw = (
-                mm(dy_2d.t(), x_2d)
+                mm(dy_2d.t().contiguous(), x_2d)
                 .reshape(weight.shape)
                 .contiguous(memory_format=suggest_memory_format(weight))
             )
@@ -328,11 +400,15 @@ def _try_im2col_gemm_conv2d_backward(grad, a, weight, shape, stride, padding, di
     )
     im2col_params = (kh, kw, dilation[0], dilation[1], padding[0], padding[1], stride[0], stride[1])
     oc_g = oc // groups
-    w_mat = (
-        weight.contiguous().reshape(oc, k_dim)
-        if groups == 1
-        else weight.contiguous().reshape(groups, oc_g, k_dim)
-    )
+    use_nhwc_pack = groups == 1 and kh * kw <= 25
+    if use_nhwc_pack:
+        w_mat = weight.permute(0, 2, 3, 1).contiguous().reshape(oc, k_dim) if output_mask[0] else None
+    else:
+        w_mat = (
+            weight.contiguous().reshape(oc, k_dim)
+            if groups == 1
+            else weight.contiguous().reshape(groups, oc_g, k_dim)
+        )
     dx = dw = db = None
 
     if output_mask[0]:
@@ -341,11 +417,74 @@ def _try_im2col_gemm_conv2d_backward(grad, a, weight, shape, stride, padding, di
         dw_acc_shape = (oc, k_dim) if groups == 1 else (groups, oc_g, k_dim)
         dw_acc = torch.zeros(dw_acc_shape, device=a.device, dtype=torch.float32) if chunk_n < n else None
 
+    sh, sw = stride
+    ph, pw = padding
+    dh, dw_dil = dilation
+    h_pad = h + 2 * ph
+    w_pad = w + 2 * pw
+    overlap_taps = (kh - 1) * dh >= sh or (kw - 1) * dw_dil >= sw
+    can_full_conv_dx = (
+        use_nhwc_pack
+        and output_mask[0]
+        and stride == (1, 1)
+        and (kh - 1) * dh >= ph
+        and (kw - 1) * dw_dil >= pw
+        and oc * kh * kw * h * w * elem_size <= max_bytes
+    )
+    w_dx_full = (
+        weight.flip((2, 3)).permute(2, 3, 0, 1).contiguous().reshape(kh * kw * oc, ic)
+        if can_full_conv_dx
+        else None
+    )
+
     if output_mask[0] or output_mask[1]:
         for b0 in range(0, n, chunk_n):
             b1 = min(n, b0 + chunk_n)
             cn = b1 - b0
-            if groups == 1:
+            if use_nhwc_pack:
+                dy_nhwc = grad[b0:b1].permute(0, 2, 3, 1).contiguous()
+                dy_2d = dy_nhwc.view(cn * spatial_out, oc)
+                if output_mask[0]:
+                    if can_full_conv_dx:
+                        dy_cols = _pack_nhwc_cols_from_nhwc(
+                            dy_nhwc,
+                            kh,
+                            kw,
+                            (1, 1),
+                            ((kh - 1) * dh - ph, (kw - 1) * dw_dil - pw),
+                            dilation,
+                            h,
+                            w,
+                        )
+                        dx_c = mm(dy_cols, w_dx_full).view(cn, h, w, ic).permute(0, 3, 1, 2)
+                    else:
+                        dcols = mm(dy_2d, w_mat).view(cn, oh, ow, kh, kw, ic)
+                        dx_acc_dt = torch.float32 if overlap_taps else a.dtype
+                        dx_pad = torch.zeros((cn, h_pad, w_pad, ic), device=a.device, dtype=dx_acc_dt)
+                        y_end_base = (oh - 1) * sh + 1
+                        x_end_base = (ow - 1) * sw + 1
+                        for ky in range(kh):
+                            ys = slice(ky * dh, ky * dh + y_end_base, sh)
+                            for kx in range(kw):
+                                xs = slice(kx * dw_dil, kx * dw_dil + x_end_base, sw)
+                                dx_pad[:, ys, xs, :].add_(dcols[:, :, :, ky, kx, :])
+                        dx_c = dx_pad[:, ph : ph + h, pw : pw + w, :].to(a.dtype).permute(0, 3, 1, 2)
+                    if dx_out is None:
+                        dx = dx_c.contiguous(memory_format=suggest_memory_format(a))
+                    else:
+                        dx_out[b0:b1].copy_(dx_c)
+                if output_mask[1]:
+                    cols_2d = _pack_nhwc_cols(a[b0:b1], kh, kw, stride, padding, dilation, oh, ow)
+                    dw_c = mm(dy_2d.t().contiguous(), cols_2d)
+                    if dw_acc is None:
+                        dw = (
+                            dw_c.view(oc, kh, kw, ic)
+                            .permute(0, 3, 1, 2)
+                            .contiguous(memory_format=suggest_memory_format(weight))
+                        )
+                    else:
+                        dw_acc.add_(dw_c.float())
+            elif groups == 1:
                 dy_2d = grad[b0:b1].permute(0, 2, 3, 1).contiguous().reshape(cn * spatial_out, oc)
                 if output_mask[0]:
                     dcols_2d = mm(dy_2d, w_mat)
@@ -361,7 +500,7 @@ def _try_im2col_gemm_conv2d_backward(grad, a, weight, shape, stride, padding, di
                     cols = torch.empty((cn, k_dim, spatial_out), device=a.device, dtype=a.dtype)
                     _C.scientific_call(335, [a_c, cols], im2col_params, [])
                     cols_2d = cols.permute(0, 2, 1).contiguous().reshape(cn * spatial_out, k_dim)
-                    dw_c = mm(dy_2d.t(), cols_2d)
+                    dw_c = mm(dy_2d.t().contiguous(), cols_2d)
                     if dw_acc is None:
                         dw = dw_c.reshape(weight.shape).contiguous(memory_format=suggest_memory_format(weight))
                     else:
@@ -398,7 +537,7 @@ def _try_im2col_gemm_conv2d_backward(grad, a, weight, shape, stride, padding, di
                         .contiguous()
                         .reshape(groups, cn * spatial_out, k_dim)
                     )
-                    dw_c = bmm(dy_g.transpose(1, 2), cols_g)
+                    dw_c = bmm(dy_g.transpose(1, 2).contiguous(), cols_g)
                     if dw_acc is None:
                         dw = dw_c.reshape(weight.shape).contiguous(memory_format=suggest_memory_format(weight))
                     else:
@@ -406,7 +545,15 @@ def _try_im2col_gemm_conv2d_backward(grad, a, weight, shape, stride, padding, di
         if output_mask[0] and dx_out is not None:
             dx = dx_out.contiguous(memory_format=suggest_memory_format(a))
         if output_mask[1] and dw_acc is not None:
-            dw = dw_acc.to(weight.dtype).reshape(weight.shape).contiguous(memory_format=suggest_memory_format(weight))
+            if use_nhwc_pack:
+                dw = (
+                    dw_acc.to(weight.dtype)
+                    .view(oc, kh, kw, ic)
+                    .permute(0, 3, 1, 2)
+                    .contiguous(memory_format=suggest_memory_format(weight))
+                )
+            else:
+                dw = dw_acc.to(weight.dtype).reshape(weight.shape).contiguous(memory_format=suggest_memory_format(weight))
 
     if output_mask[2]:
         db = sum_dim(grad, (0, 2, 3)).to(a.dtype)
@@ -420,7 +567,7 @@ def _try_col2im_gemm_conv_transpose2d(
     pkg = sys.modules.get(__package__)
     if not getattr(pkg, "_scientific_available", False):
         return None
-    eligible_dtypes, max_bytes = _im2col_conv2d_config()
+    eligible_dtypes, max_bytes = _im2col_conv2d_config(a)
     if eligible_dtypes is None or max_bytes <= 0:
         return None
     if (
@@ -538,7 +685,7 @@ def _try_im2col_gemm_conv_transpose2d_backward(
     pkg = sys.modules.get(__package__)
     if not getattr(pkg, "_scientific_available", False):
         return None
-    eligible_dtypes, max_bytes = _im2col_conv2d_config()
+    eligible_dtypes, max_bytes = _im2col_conv2d_config(a)
     if eligible_dtypes is None or max_bytes <= 0:
         return None
     if (
@@ -600,9 +747,9 @@ def _try_im2col_gemm_conv_transpose2d_backward(
     if output_mask[0]:
         dx_out = torch.empty(a.shape, device=a.device, dtype=a.dtype) if chunk_n < n else None
         w_t = (
-            weight.contiguous().reshape(ic, oc * kh * kw).t()
+            weight.contiguous().reshape(ic, oc * kh * kw).t().contiguous()
             if groups == 1
-            else weight.contiguous().reshape(groups, ic_g, k_out).transpose(1, 2)
+            else weight.contiguous().reshape(groups, ic_g, k_out).transpose(1, 2).contiguous()
         )
     if output_mask[1]:
         dw_acc_shape = (ic, oc * kh * kw) if groups == 1 else (groups, ic_g, k_out)
@@ -789,7 +936,7 @@ def _try_tensorcore_conv3d_backward(
     pkg = sys.modules.get(__package__)
     if not getattr(pkg, "_scientific_available", False):
         return None
-    eligible_dtypes, max_bytes = _im2col_conv2d_config()
+    eligible_dtypes, max_bytes = _im2col_conv2d_config(a)
     if eligible_dtypes is None or max_bytes <= 0:
         return None
     kd = weight.shape[2]

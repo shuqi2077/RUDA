@@ -2,7 +2,7 @@
 name = "ruda-torch-ascend"
 version = "0.4.0"
 edition = "2024"
-license-file = "../../../LICENSE"
+license = "Apache-2.0"
 description = "External Huawei Ascend CANN backend plugin (cdylib) for ruda-torch"
 publish = false
 

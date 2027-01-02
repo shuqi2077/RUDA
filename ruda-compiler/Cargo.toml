@@ -4,7 +4,7 @@ readme = "README.md"
 version = "0.1.33"
 edition.workspace = true
 description = "Ruda compiler frontends and target backends."
-license-file = "../LICENSE"
+license = "Apache-2.0"
 repository = "https://github.com/shuqi2077/RUDA"
 
 [features]

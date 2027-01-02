@@ -276,7 +276,7 @@ class Site:
                         "url": canonical_url,
                         "codeRepository": REPO,
                         "downloadUrl": REPO + "/releases/tag/v0.4.0",
-                        "license": REPO + "/blob/main/LICENSE",
+                        "license": "https://www.apache.org/licenses/LICENSE-2.0",
                         "programmingLanguage": ["Rust", "Python", "C++", "PTX"],
                         "runtimePlatform": [
                             "NVIDIA CUDA / Direct PTX",

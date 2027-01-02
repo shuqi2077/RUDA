@@ -411,6 +411,43 @@ def install_aten_decompositions(c_ext: Any) -> int:
                 except Exception:
                     pass
 
+    # Register remaining composite GPU decompositions not listed in torch._decomp.decomposition_table.
+    def _linear_backward(self: torch.Tensor, grad_output: torch.Tensor, weight: torch.Tensor, output_mask: list[bool]):
+        _record_decomp_hit("aten::linear_backward")
+        go_2d = grad_output.reshape(-1, grad_output.shape[-1])
+        x_2d = self.reshape(-1, self.shape[-1])
+        dx = go_2d.mm(weight).reshape(self.shape) if output_mask[0] else None
+        dw = go_2d.t().mm(x_2d) if output_mask[1] else None
+        db = go_2d.sum(0) if output_mask[2] else None
+        return dx, dw, db
+
+    extra_impls = [
+        ("linear_backward", "", _linear_backward),
+        ("index.Tensor_hacked_twin", "Tensor_hacked_twin", lambda self, indices: torch.ops.aten.index.Tensor(self, indices)),
+        (
+            "index_put.hacked_twin",
+            "hacked_twin",
+            lambda self, indices, values, accumulate=False: torch.ops.aten.index_put.default(
+                self, indices, values, accumulate
+            ),
+        ),
+        (
+            "index_put_.hacked_twin",
+            "hacked_twin",
+            lambda self, indices, values, accumulate=False: torch.ops.aten.index_put_.default(
+                self, indices, values, accumulate
+            ),
+        ),
+    ]
+    for reg_key, ov_suffix, fn in extra_impls:
+        base_name = reg_key.split(".", 1)[0]
+        if not c_ext.has_privateuse1_kernel(f"aten::{base_name}", ov_suffix):
+            try:
+                lib.impl(reg_key, fn)
+                _REGISTERED_SYNTH_OPS.append(f"aten::{reg_key}")
+            except Exception:
+                pass
+
     _ATEN_DECOMP_LIB = lib
     return len(_REGISTERED_ATEN_DECOMPS)
 

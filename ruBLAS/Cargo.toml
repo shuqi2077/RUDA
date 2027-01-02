@@ -3,7 +3,7 @@ name = "rublas"
 version.workspace = true
 edition.workspace = true
 description = "Linear algebra and matrix multiplication for Ruda."
-license-file = "LICENSE"
+license = "Apache-2.0"
 repository = "https://github.com/shuqi2077/RUDA"
 
 [features]

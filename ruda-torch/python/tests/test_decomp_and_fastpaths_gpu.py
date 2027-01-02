@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import os
 import unittest
+from unittest import mock
 
 import torch
 from torch import nn
@@ -148,36 +149,38 @@ class DecompAndFastpathGpuTests(unittest.TestCase):
             rtol, atol = (5e-3, 1e-2) if dtype == torch.float16 else (3e-2, 4e-2)
             for x_shape, w_shape, kw in configs:
                 with self.subTest(dtype=dtype, x_shape=x_shape, w_shape=w_shape, kw=kw):
-                    torch.manual_seed(7)
-                    x_ref = (torch.randn(x_shape, dtype=dtype) * 0.25).float().requires_grad_()
-                    w_ref = (torch.randn(w_shape, dtype=dtype) * 0.25).float().requires_grad_()
-                    b_ref = (torch.randn(w_shape[0], dtype=dtype) * 0.1).float().requires_grad_()
-                    y_ref = F.conv2d(x_ref, w_ref, b_ref, **kw)
-                    dy_ref = torch.randn(y_ref.shape, dtype=dtype) * 0.25
+                    with mock.patch.dict(os.environ, {"RUDA_TORCH_CONV_IM2COL": "1"}):
+                        torch.manual_seed(7)
+                        x_ref = (torch.randn(x_shape, dtype=dtype) * 0.25).float().requires_grad_()
+                        w_ref = (torch.randn(w_shape, dtype=dtype) * 0.25).float().requires_grad_()
+                        b_ref = (torch.randn(w_shape[0], dtype=dtype) * 0.1).float().requires_grad_()
+                        y_ref = F.conv2d(x_ref, w_ref, b_ref, **kw)
+                        dy_ref = torch.randn(y_ref.shape, dtype=dtype) * 0.25
 
-                    x_gpu = x_ref.detach().to(device="ruda:0", dtype=dtype).requires_grad_()
-                    w_gpu = w_ref.detach().to(device="ruda:0", dtype=dtype).requires_grad_()
-                    b_gpu = b_ref.detach().to(device="ruda:0", dtype=dtype).requires_grad_()
-                    dy_gpu = dy_ref.to(device="ruda:0", dtype=dtype)
+                        x_gpu = x_ref.detach().to(device="ruda:0", dtype=dtype).requires_grad_()
+                        w_gpu = w_ref.detach().to(device="ruda:0", dtype=dtype).requires_grad_()
+                        b_gpu = b_ref.detach().to(device="ruda:0", dtype=dtype).requires_grad_()
+                        dy_gpu = dy_ref.to(device="ruda:0", dtype=dtype)
 
-                    ruda_torch.synchronize()
-                    before = ruda_torch.execution_stats()
-                    y_gpu = F.conv2d(x_gpu, w_gpu, b_gpu, **kw)
-                    if kw["groups"] == 1:
-                        y_gpu.backward(dy_gpu)
-                    ruda_torch.synchronize()
-                    after = ruda_torch.execution_stats()
+                        ruda_torch.synchronize()
+                        before = ruda_torch.execution_stats()
+                        y_gpu = F.conv2d(x_gpu, w_gpu, b_gpu, **kw)
+                        if kw["groups"] == 1:
+                            y_gpu.backward(dy_gpu)
+                        ruda_torch.synchronize()
+                        after = ruda_torch.execution_stats()
 
-                    self.assertGreater(after["rublas_calls"], before["rublas_calls"])
-                    self.assertEqual(before["host_to_device_bytes"], after["host_to_device_bytes"])
-                    self.assertEqual(before["device_to_host_bytes"], after["device_to_host_bytes"])
+                        self.assertGreater(after["rublas_calls"], before["rublas_calls"])
+                        self.assertEqual(after["scalar_matmul_calls"], before["scalar_matmul_calls"])
+                        self.assertEqual(before["host_to_device_bytes"], after["host_to_device_bytes"])
+                        self.assertEqual(before["device_to_host_bytes"], after["device_to_host_bytes"])
 
-                    torch.testing.assert_close(y_gpu.float().cpu(), y_ref.detach(), rtol=rtol, atol=atol)
-                    if kw["groups"] == 1:
-                        y_ref.backward(dy_ref.float())
-                        torch.testing.assert_close(x_gpu.grad.float().cpu(), x_ref.grad, rtol=rtol, atol=atol)
-                        torch.testing.assert_close(w_gpu.grad.float().cpu(), w_ref.grad, rtol=rtol, atol=atol)
-                        torch.testing.assert_close(b_gpu.grad.float().cpu(), b_ref.grad, rtol=rtol, atol=atol)
+                        torch.testing.assert_close(y_gpu.float().cpu(), y_ref.detach(), rtol=rtol, atol=atol)
+                        if kw["groups"] == 1:
+                            y_ref.backward(dy_ref.float())
+                            torch.testing.assert_close(x_gpu.grad.float().cpu(), x_ref.grad, rtol=rtol, atol=atol)
+                            torch.testing.assert_close(w_gpu.grad.float().cpu(), w_ref.grad, rtol=rtol, atol=atol)
+                            torch.testing.assert_close(b_gpu.grad.float().cpu(), b_ref.grad, rtol=rtol, atol=atol)
 
     def test_packed_linear_auto_tensor_core_and_checkpoint_preservation(self):
         torch.manual_seed(19)

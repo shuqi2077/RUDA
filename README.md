@@ -3,7 +3,7 @@
 ![Rust](https://img.shields.io/badge/Rust-2024_Edition-orange?logo=rust&logoColor=white)
 [![Release](https://img.shields.io/github/v/release/shuqi2077/RUDA?color=brightgreen)](https://github.com/shuqi2077/RUDA/releases/tag/v0.4.0)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/shuqi2077/RUDA/blob/main/examples/notebooks/ruda_colab_quickstart.ipynb)
-[![License: Apache-2.0 (No-Claude)](https://img.shields.io/badge/License-Apache--2.0_(No--Claude)-blue.svg)](https://github.com/shuqi2077/RUDA/blob/main/LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](https://github.com/shuqi2077/RUDA/blob/main/LICENSE)
 ![Language](https://img.shields.io/github/languages/top/shuqi2077/RUDA)
 ![Last commit](https://img.shields.io/github/last-commit/shuqi2077/RUDA?display_timestamp=committer)
 
@@ -177,4 +177,4 @@ One repository, multiple crates with clearly defined responsibilities across lay
 
 See [Third-party notices](https://github.com/shuqi2077/RUDA/blob/main/THIRD_PARTY_NOTICES.md) for upstream attributions (including CubeCL, Burn, FlashInfer, and Reference-LAPACK).
 
-Original Ruda software code is licensed under the **[Apache 2.0 + NO CLAUDE License](https://github.com/shuqi2077/RUDA/blob/main/LICENSE)** (`LicenseRef-ApacheNC-2.0` — standard Apache-2.0 commercial and open-source permissions for all users except the excluded Anthropic/Claude entities specified in Section 10). Migrated third-party components retain their original `MIT OR Apache-2.0` licenses.
+Original Ruda software code is licensed under the **[Apache License 2.0](https://github.com/shuqi2077/RUDA/blob/main/LICENSE)** (`Apache-2.0`). Migrated third-party components retain their original `MIT OR Apache-2.0` licenses.
