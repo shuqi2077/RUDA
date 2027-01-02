@@ -239,6 +239,19 @@ def backward_values(layout, inputs, grad_outputs, device=None):
     return tuple(gradients[:layout.inputs])
 
 
+class _FirstOrderOnlyGuard(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, grad):
+        return grad
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        raise RuntimeError(
+            'StaticGraph supports first-order gradients only unless higher_order=True '
+            'or ruda_torch.higher_order_autograd() is active'
+        )
+
+
 class StaticGraphFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, graph, eager, *inputs):
@@ -265,7 +278,17 @@ class StaticGraphFunction(torch.autograd.Function):
         if torch.is_grad_enabled():
             from ._autograd_mode import is_higher_order_autograd_enabled
             if not (ctx.higher_order or is_higher_order_autograd_enabled()):
-                raise RuntimeError('StaticGraph supports first-order gradients only unless higher_order=True or ruda_torch.higher_order_autograd() is active')
+                with torch.no_grad():
+                    gradients = backward_values(ctx.layout, snapshots, grad_outputs, ctx.device)
+                guarded = []
+                for g, use in zip(gradients, needed, strict=True):
+                    if not use or g is None:
+                        guarded.append(None)
+                    elif g.is_floating_point() or g.is_complex():
+                        guarded.append(_FirstOrderOnlyGuard.apply(g.detach().requires_grad_(True)))
+                    else:
+                        guarded.append(g)
+                return (None, None, *guarded)
             leaves = tuple(
                 value.detach().requires_grad_(bool(use and value.is_floating_point()))
                 for value, use in zip(snapshots, needed, strict=True)

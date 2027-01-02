@@ -77,9 +77,19 @@ jobs:
           python3 -c 'import json, sys; items=[x.strip() for x in sys.argv[1].split(",") if x.strip()]; assert items, "empty python_versions"; print("versions=" + json.dumps(items))' "$raw" >> "$GITHUB_OUTPUT"
 
   windows_native:
-    name: Windows Rust DLLs (CUDA + WGPU plugin)
+    name: Windows Rust DLL (${{ matrix.backend }})
     runs-on: windows-2022
-    timeout-minutes: 85
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: cuda
+            cargo_args: -p ruda-torch-native
+            dst_dll: ruda_torch_native.dll
+          - backend: wgpu
+            cargo_args: -p ruda-torch-native --no-default-features --features backend-wgpu
+            dst_dll: ruda_torch_native_wgpu.dll
     defaults:
       run:
         shell: pwsh
@@ -106,32 +116,25 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target/release
-          key: torch-win-release-rust-1.97.1-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: torch-win-${{ matrix.backend }}-release-rust-1.97.1-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            torch-win-release-rust-1.97.1-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}-
+            torch-win-${{ matrix.backend }}-release-rust-1.97.1-${{ hashFiles('Cargo.lock') }}-
             torch-win-release-rust-1.97.1-${{ hashFiles('Cargo.lock') }}-
+            torch-win-${{ matrix.backend }}-release-rust-1.97.1-
             torch-win-release-rust-1.97.1-
-      - name: Build Windows CUDA native DLL, WGPU plugin DLL, and CPU plugin DLL
-        timeout-minutes: 65
+      - name: Build Windows ${{ matrix.backend }} native DLL
+        timeout-minutes: 55
         run: |
           New-Item -ItemType Directory -Force -Path target/plugins | Out-Null
-          cargo build --release --locked -p ruda-torch-native --no-default-features --features backend-wgpu
+          $cmd = "cargo build --release --locked ${{ matrix.cargo_args }}"
+          Invoke-Expression $cmd
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          Copy-Item target/release/ruda_torch_native.dll target/plugins/ruda_torch_native_wgpu.dll -Force
-          cargo build --release --locked -p ruda-torch-native --no-default-features --features backend-cpu
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          Copy-Item target/release/ruda_torch_native.dll target/plugins/ruda_torch_native_cpu.dll -Force
-          cargo build --release --locked -p ruda-torch-native
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          Copy-Item target/release/ruda_torch_native.dll target/plugins/ruda_torch_native.dll -Force
-      - name: Save Windows native DLLs
+          Copy-Item target/release/ruda_torch_native.dll "target/plugins/${{ matrix.dst_dll }}" -Force
+      - name: Save Windows ${{ matrix.backend }} DLL
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ruda-torch-native-win-amd64-abi10-${{ github.sha }}
-          path: |
-            target/plugins/ruda_torch_native.dll
-            target/plugins/ruda_torch_native_wgpu.dll
-            target/plugins/ruda_torch_native_cpu.dll
+          name: ruda-torch-native-win-amd64-${{ matrix.backend }}-abi10-${{ github.sha }}
+          path: target/plugins/${{ matrix.dst_dll }}
           if-no-files-found: error
           retention-days: 7
       - name: Save Rust build cache
@@ -145,9 +148,33 @@ jobs:
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   linux_native:
-    name: Linux Rust SOs (CUDA + ROCm + WGPU plugins)
+    name: Linux Rust SO (${{ matrix.backend }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: cuda
+            run_ptx_tests: 'true'
+            cargo_args: -p ruda-torch-native
+            src_so: libruda_torch_native.so
+            dst_so: libruda_torch_native.so
+          - backend: rocm
+            run_ptx_tests: 'false'
+            cargo_args: -p ruda-torch-native --no-default-features --features backend-rocm
+            src_so: libruda_torch_native.so
+            dst_so: libruda_torch_native_rocm.so
+          - backend: wgpu
+            run_ptx_tests: 'false'
+            cargo_args: -p ruda-torch-native --no-default-features --features backend-wgpu
+            src_so: libruda_torch_native.so
+            dst_so: libruda_torch_native_wgpu.so
+          - backend: ascend
+            run_ptx_tests: 'false'
+            cargo_args: -p ruda-torch-ascend
+            src_so: librust_ascend_torch.so
+            dst_so: librust_ascend_torch.so
     defaults:
       run:
         shell: bash
@@ -177,42 +204,34 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target/release
-          key: torch-linux-release-rust-1.97.1-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: torch-linux-${{ matrix.backend }}-release-rust-1.97.1-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
+            torch-linux-${{ matrix.backend }}-release-rust-1.97.1-${{ hashFiles('Cargo.lock') }}-
             torch-linux-release-rust-1.97.1-${{ hashFiles('Cargo.lock') }}-
+            torch-linux-${{ matrix.backend }}-release-rust-1.97.1-
             torch-linux-release-rust-1.97.1-
       - name: Compile and validate native attention PTX
+        if: matrix.run_ptx_tests == 'true'
         run: |
           RUDA_PTX_TEST_OUTPUT="$GITHUB_WORKSPACE/target/ptx-vector-memory" cargo test --release --locked -p ruda-compiler --no-default-features --features ptx ptx::tests
           cargo test --release --locked -p ruDNN --test flash-training-layout --features tensor-paged-attention,ruda-test-runtime/cuda
           RUDA_FLASH_PTX_OUTPUT="$GITHUB_WORKSPACE/target/ptx-flash-training" cargo test --release --locked -p ruDNN --test flash-training-ptx --features tensor-paged-attention,ruda-test-runtime/cuda
-      - name: Build multi-backend native libraries (ROCm, WGPU, CPU, Ascend, CUDA Direct-PTX)
+      - name: Build Linux ${{ matrix.backend }} native SO
         run: |
           mkdir -p target/plugins
-          cargo build --release --locked -p ruda-torch-native --no-default-features --features backend-rocm
-          cp target/release/libruda_torch_native.so target/plugins/libruda_torch_native_rocm.so
-          cargo build --release --locked -p ruda-torch-native --no-default-features --features backend-wgpu
-          cp target/release/libruda_torch_native.so target/plugins/libruda_torch_native_wgpu.so
-          cargo build --release --locked -p ruda-torch-native --no-default-features --features backend-cpu
-          cp target/release/libruda_torch_native.so target/plugins/libruda_torch_native_cpu.so
-          cargo build --release --locked -p ruda-torch-ascend
-          cp target/release/librust_ascend_torch.so target/plugins/librust_ascend_torch.so
-          cargo build --release --locked -p ruda-torch-native
-          cp target/release/libruda_torch_native.so target/plugins/libruda_torch_native.so
-          cargo check --release --locked -p ruDNN --lib --tests --features tensor-paged-attention,ruda-test-runtime/cuda
-          test "$(find target/ptx-vector-memory -maxdepth 1 -name 'packed_vector_memory_*.ptx' | wc -l)" -eq 48
-          test "$(find target/ptx-vector-memory -maxdepth 1 -name 'unsigned_power2_*.ptx' | wc -l)" -eq 288
-          test "$(find target/ptx-vector-memory -maxdepth 1 -name 'async_groups_*.ptx' | wc -l)" -eq 8
-      - name: Save Linux native libraries
+          cargo build --release --locked ${{ matrix.cargo_args }}
+          cp "target/release/${{ matrix.src_so }}" "target/plugins/${{ matrix.dst_so }}"
+          if [ '${{ matrix.run_ptx_tests }}' = 'true' ]; then
+            cargo check --release --locked -p ruDNN --lib --tests --features tensor-paged-attention,ruda-test-runtime/cuda
+            test "$(find target/ptx-vector-memory -maxdepth 1 -name 'packed_vector_memory_*.ptx' | wc -l)" -eq 48
+            test "$(find target/ptx-vector-memory -maxdepth 1 -name 'unsigned_power2_*.ptx' | wc -l)" -eq 288
+            test "$(find target/ptx-vector-memory -maxdepth 1 -name 'async_groups_*.ptx' | wc -l)" -eq 8
+          fi
+      - name: Save Linux ${{ matrix.backend }} native library
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ruda-torch-native-linux-x86_64-abi10-${{ github.sha }}
-          path: |
-            target/plugins/libruda_torch_native.so
-            target/plugins/libruda_torch_native_rocm.so
-            target/plugins/libruda_torch_native_wgpu.so
-            target/plugins/libruda_torch_native_cpu.so
-            target/plugins/librust_ascend_torch.so
+          name: ruda-torch-native-linux-x86_64-${{ matrix.backend }}-abi10-${{ github.sha }}
+          path: target/plugins/${{ matrix.dst_so }}
           compression-level: 6
           if-no-files-found: error
           retention-days: 14
@@ -252,8 +271,9 @@ jobs:
       - name: Restore Linux native libraries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: ruda-torch-native-linux-x86_64-abi10-${{ github.sha }}
+          pattern: ruda-torch-native-linux-x86_64-*-abi10-${{ github.sha }}
           path: native-plugins
+          merge-multiple: true
       - name: Stage default CUDA native SO into wheel package
         run: cp native-plugins/libruda_torch_native.so ruda-torch/python/ruda_torch/libruda_torch_native.so
       - name: Install PyTorch and wheel tooling
@@ -275,7 +295,6 @@ jobs:
               RUDA_TORCH_PLUGIN_DIRS="$GITHUB_WORKSPACE/native-plugins" python "$GITHUB_WORKSPACE/ruda-torch/python/tests/test_dlpack_and_backends.py"
               RUDA_TORCH_BACKEND=rocm RUDA_TORCH_PLUGIN_DIRS="$GITHUB_WORKSPACE/native-plugins" python -c "import ruda_torch; assert ruda_torch.active_backend() == 'rocm' and ruda_torch.dlpack_device_type() == 10"
               RUDA_TORCH_BACKEND=wgpu RUDA_TORCH_PLUGIN_DIRS="$GITHUB_WORKSPACE/native-plugins" python -c "import ruda_torch; assert ruda_torch.active_backend() == 'wgpu' and ruda_torch.dlpack_device_type() == 15"
-              RUDA_TORCH_BACKEND=cpu RUDA_TORCH_PLUGIN_DIRS="$GITHUB_WORKSPACE/native-plugins" python -c "import ruda_torch; assert ruda_torch.active_backend() == 'cpu' and ruda_torch.dlpack_device_type() == 1"
               RUDA_TORCH_BACKEND=ascend RUDA_TORCH_PLUGIN_DIRS="$GITHUB_WORKSPACE/native-plugins" python -c "import ruda_torch; assert ruda_torch.active_backend() == 'ascend' and ruda_torch.dlpack_device_type() == 12"
             )
           fi
@@ -313,8 +332,9 @@ jobs:
       - name: Restore Windows native DLLs
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: ruda-torch-native-win-amd64-abi10-${{ github.sha }}
+          pattern: ruda-torch-native-win-amd64-*-abi10-${{ github.sha }}
           path: native-plugins
+          merge-multiple: true
       - name: Stage default CUDA native DLL into wheel package
         run: Copy-Item native-plugins/ruda_torch_native.dll ruda-torch/python/ruda_torch/ruda_torch_native.dll -Force
       - name: Install PyTorch and wheel tooling
@@ -358,9 +378,6 @@ jobs:
               $env:RUDA_TORCH_BACKEND = 'wgpu'
               python -c "import ruda_torch; assert ruda_torch.active_backend() == 'wgpu' and ruda_torch.dlpack_device_type() == 15"
               if ($LASTEXITCODE) { exit $LASTEXITCODE }
-              $env:RUDA_TORCH_BACKEND = 'cpu'
-              python -c "import ruda_torch; assert ruda_torch.active_backend() == 'cpu' and ruda_torch.dlpack_device_type() == 1"
-              if ($LASTEXITCODE) { exit $LASTEXITCODE }
             } finally {
               Remove-Item Env:RUDA_TORCH_BACKEND -ErrorAction SilentlyContinue
               Pop-Location
@@ -375,9 +392,19 @@ jobs:
           retention-days: 7
 
   macos_native:
-    name: macOS Apple Silicon dylibs (Metal + WGPU + CPU plugins)
-    runs-on: macos-14
-    timeout-minutes: 60
+    name: macOS Apple Silicon dylib (${{ matrix.backend }})
+    runs-on: macos-15
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: metal
+            cargo_args: -p ruda-torch-native --no-default-features --features backend-metal
+            dst_dylib: libruda_torch_native.dylib
+          - backend: wgpu
+            cargo_args: -p ruda-torch-native --no-default-features --features backend-wgpu
+            dst_dylib: libruda_torch_native_wgpu.dylib
     defaults:
       run:
         shell: bash
@@ -397,27 +424,22 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target/release
-          key: torch-macos-arm64-rust-1.97.1-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: torch-macos-arm64-${{ matrix.backend }}-rust-1.97.1-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
+            torch-macos-arm64-${{ matrix.backend }}-rust-1.97.1-${{ hashFiles('Cargo.lock') }}-
             torch-macos-arm64-rust-1.97.1-${{ hashFiles('Cargo.lock') }}-
+            torch-macos-arm64-${{ matrix.backend }}-rust-1.97.1-
             torch-macos-arm64-rust-1.97.1-
-      - name: Build Apple Silicon Metal default dylib plus WGPU and CPU plugins
+      - name: Build Apple Silicon ${{ matrix.backend }} dylib
         run: |
           mkdir -p target/plugins
-          cargo build --release --locked -p ruda-torch-native --no-default-features --features backend-wgpu
-          cp target/release/libruda_torch_native.dylib target/plugins/libruda_torch_native_wgpu.dylib
-          cargo build --release --locked -p ruda-torch-native --no-default-features --features backend-cpu
-          cp target/release/libruda_torch_native.dylib target/plugins/libruda_torch_native_cpu.dylib
-          cargo build --release --locked -p ruda-torch-native --no-default-features --features backend-metal
-          cp target/release/libruda_torch_native.dylib target/plugins/libruda_torch_native.dylib
-      - name: Save macOS native dylibs
+          cargo build --release --locked ${{ matrix.cargo_args }}
+          cp target/release/libruda_torch_native.dylib "target/plugins/${{ matrix.dst_dylib }}"
+      - name: Save macOS ${{ matrix.backend }} native dylib
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ruda-torch-native-macos-arm64-abi10-${{ github.sha }}
-          path: |
-            target/plugins/libruda_torch_native.dylib
-            target/plugins/libruda_torch_native_wgpu.dylib
-            target/plugins/libruda_torch_native_cpu.dylib
+          name: ruda-torch-native-macos-arm64-${{ matrix.backend }}-abi10-${{ github.sha }}
+          path: target/plugins/${{ matrix.dst_dylib }}
           if-no-files-found: error
           retention-days: 7
       - name: Save macOS build cache
@@ -433,7 +455,7 @@ jobs:
   macos_wheels:
     name: macOS arm64 wheel (CPython ${{ matrix.python }})
     needs: [matrix_config, macos_native]
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -454,15 +476,16 @@ jobs:
       - name: Restore macOS native dylibs
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: ruda-torch-native-macos-arm64-abi10-${{ github.sha }}
+          pattern: ruda-torch-native-macos-arm64-*-abi10-${{ github.sha }}
           path: native-plugins
+          merge-multiple: true
       - name: Stage default Metal native dylib into wheel package
         run: cp native-plugins/libruda_torch_native.dylib ruda-torch/python/ruda_torch/libruda_torch_native.dylib
       - name: Install PyTorch and wheel tooling
         run: |
           python -m pip install setuptools==80.9.0 wheel==0.45.1 packaging==25.0
           python -m pip install "torch==$TORCH_VERSION" || python -m pip install torch
-      - name: Build macOS Apple Silicon wheel and verify Metal, WGPU, and CPU plugins
+      - name: Build macOS Apple Silicon wheel and verify Metal and WGPU plugins
         working-directory: ruda-torch/python
         run: |
           python -m compileall -q ruda_torch tests
@@ -474,7 +497,6 @@ jobs:
               cd "$RUNNER_TEMP"
               RUDA_TORCH_PLUGIN_DIRS="$GITHUB_WORKSPACE/native-plugins" python -c "import ruda_torch; assert ruda_torch.active_backend() == 'metal' and ruda_torch.dlpack_device_type() == 8"
               RUDA_TORCH_BACKEND=wgpu RUDA_TORCH_PLUGIN_DIRS="$GITHUB_WORKSPACE/native-plugins" python -c "import ruda_torch; assert ruda_torch.active_backend() == 'wgpu' and ruda_torch.dlpack_device_type() == 15"
-              RUDA_TORCH_BACKEND=cpu RUDA_TORCH_PLUGIN_DIRS="$GITHUB_WORKSPACE/native-plugins" python -c "import ruda_torch; assert ruda_torch.active_backend() == 'cpu' and ruda_torch.dlpack_device_type() == 1"
             )
           fi
       - name: Upload macOS arm64 wheel
@@ -511,26 +533,26 @@ jobs:
           merge-multiple: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: ruda-torch-native-linux-x86_64-abi10-${{ github.sha }}
+          pattern: ruda-torch-native-linux-x86_64-*-abi10-${{ github.sha }}
           path: release/plugins-linux
+          merge-multiple: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: ruda-torch-native-win-amd64-abi10-${{ github.sha }}
+          pattern: ruda-torch-native-win-amd64-*-abi10-${{ github.sha }}
           path: release/plugins-windows
+          merge-multiple: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: ruda-torch-native-macos-arm64-abi10-${{ github.sha }}
+          pattern: ruda-torch-native-macos-arm64-*-abi10-${{ github.sha }}
           path: release/plugins-macos
+          merge-multiple: true
       - name: Validate wheels and generate manifest & SHA256SUMS
         run: |
           cp release/plugins-linux/libruda_torch_native_rocm.so release/
           cp release/plugins-linux/libruda_torch_native_wgpu.so release/
-          cp release/plugins-linux/libruda_torch_native_cpu.so release/
           cp release/plugins-linux/librust_ascend_torch.so release/
           cp release/plugins-windows/ruda_torch_native_wgpu.dll release/
-          cp release/plugins-windows/ruda_torch_native_cpu.dll release/
           cp release/plugins-macos/libruda_torch_native_wgpu.dylib release/
-          cp release/plugins-macos/libruda_torch_native_cpu.dylib release/
           cp release/pypi-dist/*.whl release/
           python3 - <<'PY'
           import email
@@ -575,12 +597,9 @@ jobs:
               'plugins': [
                   'libruda_torch_native_rocm.so',
                   'libruda_torch_native_wgpu.so',
-                  'libruda_torch_native_cpu.so',
                   'librust_ascend_torch.so',
                   'ruda_torch_native_wgpu.dll',
-                  'ruda_torch_native_cpu.dll',
                   'libruda_torch_native_wgpu.dylib',
-                  'libruda_torch_native_cpu.dylib',
               ],
           }
           (rel_dir / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
