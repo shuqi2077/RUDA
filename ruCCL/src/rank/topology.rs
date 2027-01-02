@@ -2164,20 +2164,36 @@ fn parse_u64_environment(name: &'static str, default: u64) -> Result<u64, Topolo
 }
 
 fn parse_collective_transport_environment() -> Result<CollectiveTransport, TopologyError> {
-    match env::var("GX1_COLLECTIVE_TRANSPORT") {
+    let (var_name, raw) = match env::var("RUCCL_TRANSPORT") {
+        Ok(val) => ("RUCCL_TRANSPORT", Ok(val)),
+        Err(env::VarError::NotPresent) => match env::var("RUCCL_COLLECTIVE_TRANSPORT") {
+            Ok(val) => ("RUCCL_COLLECTIVE_TRANSPORT", Ok(val)),
+            Err(env::VarError::NotPresent) => (
+                "GX1_COLLECTIVE_TRANSPORT",
+                env::var("GX1_COLLECTIVE_TRANSPORT"),
+            ),
+            Err(other) => ("RUCCL_COLLECTIVE_TRANSPORT", Err(other)),
+        },
+        Err(other) => ("RUCCL_TRANSPORT", Err(other)),
+    };
+    match raw {
         Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
             "coordinator" | "tcp_coordinator" | "tcp_host_staged" => {
                 Ok(CollectiveTransport::TcpHostStaged)
             }
             "peer" | "tcp_peer" => Ok(CollectiveTransport::TcpPeer),
+            "pcie_peer" | "ipc" | "ipc_p2p" | "nvlink" | "p2p" => {
+                Ok(CollectiveTransport::PciePeer)
+            }
+            "rdma" | "ibverbs" | "gpudirect_rdma" => Ok(CollectiveTransport::Rdma),
             _ => Err(TopologyError::InvalidEnvironment {
-                name: "GX1_COLLECTIVE_TRANSPORT",
+                name: var_name,
                 value,
             }),
         },
         Err(env::VarError::NotPresent) => Ok(CollectiveTransport::TcpHostStaged),
         Err(env::VarError::NotUnicode(value)) => Err(TopologyError::InvalidEnvironment {
-            name: "GX1_COLLECTIVE_TRANSPORT",
+            name: var_name,
             value: value.to_string_lossy().into_owned(),
         }),
     }

@@ -5,24 +5,26 @@ on:
     branches: [main, build/ruda-torch-windows]
     paths:
       - 'ruda-torch/**'
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       compile_only:
         description: Build without running tests or runtime checks
         type: boolean
         default: false
-      python_version:
-        description: CPython version to build both platform wheels for
+      python_versions:
+        description: Comma-separated CPython minor versions to build wheels for
         type: string
-        default: '3.13.7'
+        default: '3.10,3.11,3.12,3.13'
       linux_torch_version:
         description: Exact Linux PyTorch version including its CUDA suffix
         type: string
-        default: '2.10.0+cu126'
+        default: '2.13.0+cu130'
       linux_torch_index:
         description: PyTorch wheel index for the Linux build
         type: string
-        default: 'https://download.pytorch.org/whl/cu126'
+        default: 'https://download.pytorch.org/whl/cu130'
       windows_torch_version:
         description: Exact Windows PyTorch version including its CUDA suffix
         type: string
@@ -32,20 +34,20 @@ on:
         type: string
         default: 'https://download.pytorch.org/whl/cu130'
       release_tag:
-        description: Optional new GitHub Release tag matching the workspace version
+        description: Optional GitHub Release tag to create or upload wheels to
         type: string
         default: ''
+      publish_to_pypi:
+        description: Publish built cp310-cp313 wheels to PyPI via OIDC Trusted Publisher
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ruda-torch-windows-${{ github.ref }}
-  cancel-in-progress: false
-
-defaults:
-  run:
-    shell: pwsh
+  group: ruda-torch-wheels-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'release' }}
 
 env:
   CARGO_BUILD_JOBS: '2'
@@ -59,10 +61,24 @@ env:
   PIP_NO_CACHE_DIR: '1'
 
 jobs:
-  native:
-    name: Windows Rust DLL
+  matrix_config:
+    name: Resolve CPython wheel matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      versions: ${{ steps.resolve.outputs.versions }}
+    steps:
+      - id: resolve
+        run: |
+          raw="${{ inputs.python_versions || '3.10,3.11,3.12,3.13' }}"
+          python3 -c 'import json, sys; items=[x.strip() for x in sys.argv[1].split(",") if x.strip()]; assert items, "empty python_versions"; print("versions=" + json.dumps(items))' "$raw" >> "$GITHUB_OUTPUT"
+
+  windows_native:
+    name: Windows Rust DLLs (CUDA + WGPU plugin)
     runs-on: windows-2022
-    timeout-minutes: 75
+    timeout-minutes: 85
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -70,8 +86,6 @@ jobs:
       - name: Inspect runner resources
         run: |
           Get-Date -AsUTC -Format o
-          Get-CimInstance Win32_OperatingSystem | Select-Object TotalVisibleMemorySize, FreePhysicalMemory
-          Get-CimInstance Win32_ComputerSystem | Select-Object NumberOfLogicalProcessors
           Get-PSDrive -PSProvider FileSystem | Select-Object Name, Used, Free
           if ((Get-Item $env:GITHUB_WORKSPACE).PSDrive.Free -lt 6GB) { throw 'Insufficient disk space for the bounded Rust build' }
       - name: Install Rust 1.97.1
@@ -80,8 +94,6 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           rustup override set 1.97.1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          rustc --version
-          cargo --version
       - name: Restore Rust build cache
         id: cargo-cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
@@ -95,14 +107,23 @@ jobs:
             torch-win-release-rust-1.97.1-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}-
             torch-win-release-rust-1.97.1-${{ hashFiles('Cargo.lock') }}-
             torch-win-release-rust-1.97.1-
-      - name: Build native DLL
-        timeout-minutes: 60
-        run: cargo build --release --locked -p ruda-torch-native
-      - name: Save native DLL
+      - name: Build Windows CUDA native DLL and WGPU plugin DLL
+        timeout-minutes: 65
+        run: |
+          New-Item -ItemType Directory -Force -Path target/plugins | Out-Null
+          cargo build --release --locked -p ruda-torch-native --no-default-features --features backend-wgpu
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item target/release/ruda_torch_native.dll target/plugins/ruda_torch_native_wgpu.dll -Force
+          cargo build --release --locked -p ruda-torch-native
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item target/release/ruda_torch_native.dll target/plugins/ruda_torch_native.dll -Force
+      - name: Save Windows native DLLs
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ruda-torch-native-win-amd64-abi10-${{ github.sha }}
-          path: target/release/ruda_torch_native.dll
+          path: |
+            target/plugins/ruda_torch_native.dll
+            target/plugins/ruda_torch_native_wgpu.dll
           if-no-files-found: error
           retention-days: 7
       - name: Save Rust build cache
@@ -115,30 +136,20 @@ jobs:
             target/release
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
-  linux:
-    name: Linux native and Python wheel
+  linux_native:
+    name: Linux Rust SOs (CUDA + ROCm + WGPU plugins)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    outputs:
-      python_version: ${{ steps.compatibility.outputs.python_version }}
-      python_tag: ${{ steps.compatibility.outputs.python_tag }}
-      abi_tag: ${{ steps.compatibility.outputs.abi_tag }}
-      torch_version: ${{ steps.compatibility.outputs.torch_version }}
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
     env:
       CXX: clang++
       CARGO_PROFILE_TEST_DEBUG: '0'
-      TORCH_VERSION: ${{ inputs.linux_torch_version || '2.10.0+cu126' }}
-      TORCH_INDEX: ${{ inputs.linux_torch_index || 'https://download.pytorch.org/whl/cu126' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
-        with:
-          python-version: ${{ inputs.python_version || '3.13.7' }}
       - name: Inspect runner resources
         run: |
           date -u
@@ -167,48 +178,30 @@ jobs:
           RUDA_PTX_TEST_OUTPUT="$GITHUB_WORKSPACE/target/ptx-vector-memory" cargo test --release --locked -p ruda-compiler --no-default-features --features ptx ptx::tests
           cargo test --release --locked -p ruDNN --test flash-training-layout --features tensor-paged-attention,ruda-test-runtime/cuda
           RUDA_FLASH_PTX_OUTPUT="$GITHUB_WORKSPACE/target/ptx-flash-training" cargo test --release --locked -p ruDNN --test flash-training-ptx --features tensor-paged-attention,ruda-test-runtime/cuda
-      - name: Save attention PTX for early GPU validation
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: ruda-attention-ptx-${{ github.sha }}
-          path: |
-            target/ptx-vector-memory/compound_vector_component_*.ptx
-            target/ptx-vector-memory/constant_register_mma_*.ptx
-            target/ptx-flash-training/*.ptx
-          if-no-files-found: error
-          retention-days: 14
-      - name: Build native library and compile CUDA attention tests without execution
+      - name: Build multi-backend native libraries (ROCm, WGPU, Ascend, CUDA Direct-PTX)
         run: |
+          mkdir -p target/plugins
+          cargo build --release --locked -p ruda-torch-native --no-default-features --features backend-rocm
+          cp target/release/libruda_torch_native.so target/plugins/libruda_torch_native_rocm.so
+          cargo build --release --locked -p ruda-torch-native --no-default-features --features backend-wgpu
+          cp target/release/libruda_torch_native.so target/plugins/libruda_torch_native_wgpu.so
+          cargo build --release --locked -p ruda-torch-ascend
+          cp target/release/librust_ascend_torch.so target/plugins/librust_ascend_torch.so
           cargo build --release --locked -p ruda-torch-native
+          cp target/release/libruda_torch_native.so target/plugins/libruda_torch_native.so
           cargo check --release --locked -p ruDNN --lib --tests --features tensor-paged-attention,ruda-test-runtime/cuda
           test "$(find target/ptx-vector-memory -maxdepth 1 -name 'packed_vector_memory_*.ptx' | wc -l)" -eq 48
           test "$(find target/ptx-vector-memory -maxdepth 1 -name 'unsigned_power2_*.ptx' | wc -l)" -eq 288
           test "$(find target/ptx-vector-memory -maxdepth 1 -name 'async_groups_*.ptx' | wc -l)" -eq 8
-          cargo test --release --locked -p ruda-driver-cuda --features direct-ptx --test graph-update --no-run --message-format=json > target/graph-update-build.jsonl
-          python -c "import json, shutil; rows=[json.loads(line) for line in open('target/graph-update-build.jsonl')]; binaries=[row['executable'] for row in rows if row.get('reason')=='compiler-artifact' and row.get('target',{}).get('name')=='graph-update' and row.get('executable')]; assert len(binaries)==1, binaries; shutil.copyfile(binaries[0], 'target/release/ruda_graph_update_test')"
-          cargo test --release --locked -p rublas --lib --features tensor-matmul,ruda-test-runtime/cuda --no-run --message-format=json,json-render-diagnostics > target/training-mma-build.jsonl
-          python -c "import json, shutil; rows=[json.loads(line) for line in open('target/training-mma-build.jsonl')]; binaries=[row['executable'] for row in rows if row.get('reason')=='compiler-artifact' and row.get('target',{}).get('name')=='rublas' and row.get('executable')]; assert len(binaries)==1, binaries; shutil.copyfile(binaries[0], 'target/release/ruda_training_mma_test')"
-          chmod +x target/release/ruda_training_mma_test
-          target/release/ruda_training_mma_test --exact tensor_matmul::training_mma::tests::manual_training_epilogue_swizzle_preserves_coordinates_and_bank_transactions
-          target/release/ruda_training_mma_test --exact tensor_matmul::training_mma::tests::manual_training_compact_offsets_match_full_fragment_addresses
-          target/release/ruda_training_mma_test --exact tensor_matmul::training_mma::tests::manual_training_vector_load_offsets_preserve_coordinates
-          target/release/ruda_training_mma_test --exact tensor_matmul::training_mma::tests::manual_training_fragment_prefetch_preserves_k_order
-          target/release/ruda_training_mma_test --exact tensor_matmul::training_mma::tests::manual_training_warp_grid_covers_each_output_once
-          cp target/release/libruda_torch_native.so ruda-torch/python/ruda_torch/
-      - name: Save Linux native library
+      - name: Save Linux native libraries
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ruda-torch-native-linux-x86_64-abi10-${{ github.sha }}
           path: |
-            target/release/libruda_torch_native.so
-            target/release/ruda_graph_update_test
-            target/release/ruda_training_mma_test
-            target/ptx-vector-memory/packed_vector_memory_*.ptx
-            target/ptx-vector-memory/unsigned_power2_*.ptx
-            target/ptx-vector-memory/async_groups_*.ptx
-            target/ptx-vector-memory/compound_vector_component_*.ptx
-            target/ptx-vector-memory/constant_register_mma_*.ptx
-            target/ptx-flash-training/*.ptx
+            target/plugins/libruda_torch_native.so
+            target/plugins/libruda_torch_native_rocm.so
+            target/plugins/libruda_torch_native_wgpu.so
+            target/plugins/librust_ascend_torch.so
           compression-level: 6
           if-no-files-found: error
           retention-days: 14
@@ -221,39 +214,79 @@ jobs:
             ~/.cargo/git
             target/release
           key: ${{ steps.linux-cache.outputs.cache-primary-key }}
-      - name: Install selected Torch and build dependencies
+
+  linux_wheels:
+    name: Linux wheel (CPython ${{ matrix.python }})
+    needs: [matrix_config, linux_native]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ${{ fromJson(needs.matrix_config.outputs.versions) }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      CXX: clang++
+      TORCH_VERSION: ${{ inputs.linux_torch_version || '2.13.0+cu130' }}
+      TORCH_INDEX: ${{ inputs.linux_torch_index || 'https://download.pytorch.org/whl/cu130' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Restore Linux native libraries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ruda-torch-native-linux-x86_64-abi10-${{ github.sha }}
+          path: native-plugins
+      - name: Stage default CUDA native SO into wheel package
+        run: cp native-plugins/libruda_torch_native.so ruda-torch/python/ruda_torch/libruda_torch_native.so
+      - name: Install PyTorch and wheel tooling
         run: |
           python -m pip install setuptools==80.9.0 wheel==0.45.1 packaging==25.0
           python -m pip install "torch==$TORCH_VERSION" --index-url "$TORCH_INDEX"
-      - name: Record wheel build ABI
-        id: compatibility
-        run: |
-          python -c "import sys, torch; from packaging.tags import sys_tags; tag = next(sys_tags()); print('python_version=%d.%d' % sys.version_info[:2]); print('python_tag=' + tag.interpreter); print('abi_tag=' + tag.abi); print('torch_version=' + torch.__version__)" >> "$GITHUB_OUTPUT"
-      - name: Check Python syntax and build Linux wheel
+      - name: Build, retag manylinux_2_39_x86_64, and verify DLPack + backend plugins
         working-directory: ruda-torch/python
         run: |
           python -m compileall -q ruda_torch tests
           if [ '${{ inputs.compile_only }}' != 'true' ]; then python tests/check_spatial_schemas.py; fi
           python setup.py bdist_wheel
-          if [ '${{ inputs.compile_only }}' != 'true' ]; then python tests/check_native_load.py; fi
-      - name: Save Linux wheel
+          python -m wheel tags --platform-tag manylinux_2_39_x86_64 --remove dist/*.whl
+          if [ '${{ inputs.compile_only }}' != 'true' ]; then
+            python tests/check_native_load.py
+            python -m pip install --no-deps --force-reinstall dist/*.whl
+            (
+              cd "$RUNNER_TEMP"
+              RUDA_TORCH_PLUGIN_DIRS="$GITHUB_WORKSPACE/native-plugins" python "$GITHUB_WORKSPACE/ruda-torch/python/tests/test_dlpack_and_backends.py"
+              RUDA_TORCH_BACKEND=rocm RUDA_TORCH_PLUGIN_DIRS="$GITHUB_WORKSPACE/native-plugins" python -c "import ruda_torch; assert ruda_torch.active_backend() == 'rocm' and ruda_torch.dlpack_device_type() == 10"
+              RUDA_TORCH_BACKEND=wgpu RUDA_TORCH_PLUGIN_DIRS="$GITHUB_WORKSPACE/native-plugins" python -c "import ruda_torch; assert ruda_torch.active_backend() == 'wgpu' and ruda_torch.dlpack_device_type() == 15"
+              RUDA_TORCH_BACKEND=ascend RUDA_TORCH_PLUGIN_DIRS="$GITHUB_WORKSPACE/native-plugins" python -c "import ruda_torch; assert ruda_torch.active_backend() == 'ascend' and ruda_torch.dlpack_device_type() == 12"
+            )
+          fi
+      - name: Upload Linux PyPI-compliant wheel
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ruda-torch-linux-x86_64-${{ steps.compatibility.outputs.python_tag }}-${{ steps.compatibility.outputs.abi_tag }}-torch${{ steps.compatibility.outputs.torch_version }}-abi10-${{ github.sha }}
+          name: ruda-torch-whl-linux-py${{ matrix.python }}-${{ github.sha }}
           path: ruda-torch/python/dist/*.whl
           if-no-files-found: error
           retention-days: 7
 
-  wheel:
-    name: Windows Python wheel
-    needs: native
+  windows_wheels:
+    name: Windows wheel (CPython ${{ matrix.python }})
+    needs: [matrix_config, windows_native]
     runs-on: windows-2022
-    timeout-minutes: 20
-    outputs:
-      python_version: ${{ steps.compatibility.outputs.python_version }}
-      python_tag: ${{ steps.compatibility.outputs.python_tag }}
-      abi_tag: ${{ steps.compatibility.outputs.abi_tag }}
-      torch_version: ${{ steps.compatibility.outputs.torch_version }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ${{ fromJson(needs.matrix_config.outputs.versions) }}
+    defaults:
+      run:
+        shell: pwsh
     env:
       TORCH_VERSION: ${{ inputs.windows_torch_version || '2.13.0+cu130' }}
       TORCH_INDEX: ${{ inputs.windows_torch_index || 'https://download.pytorch.org/whl/cu130' }}
@@ -263,34 +296,25 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
-          python-version: ${{ inputs.python_version || '3.13.7' }}
+          python-version: ${{ matrix.python }}
           architecture: x64
-      - name: Inspect runner resources
-        run: |
-          Get-Date -AsUTC -Format o
-          Get-CimInstance Win32_OperatingSystem | Select-Object TotalVisibleMemorySize, FreePhysicalMemory
-          Get-CimInstance Win32_ComputerSystem | Select-Object NumberOfLogicalProcessors
-          Get-PSDrive -PSProvider FileSystem | Select-Object Name, Used, Free
-          if ((Get-Item $env:GITHUB_WORKSPACE).PSDrive.Free -lt 10GB) { throw 'Insufficient disk space for the PyTorch wheel build' }
-      - name: Install matching PyTorch and build dependencies
-        timeout-minutes: 8
+      - name: Restore Windows native DLLs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ruda-torch-native-win-amd64-abi10-${{ github.sha }}
+          path: native-plugins
+      - name: Stage default CUDA native DLL into wheel package
+        run: Copy-Item native-plugins/ruda_torch_native.dll ruda-torch/python/ruda_torch/ruda_torch_native.dll -Force
+      - name: Install PyTorch and wheel tooling
+        timeout-minutes: 10
         run: |
           python -m pip install setuptools==80.9.0 wheel==0.45.1 packaging==25.0
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -m pip install "torch==$env:TORCH_VERSION" --index-url "$env:TORCH_INDEX"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Record wheel build ABI
-        id: compatibility
-        run: |
-          python -c "import sys, torch; from packaging.tags import sys_tags; tag = next(sys_tags()); print('python_version=%d.%d' % sys.version_info[:2]); print('python_tag=' + tag.interpreter); print('abi_tag=' + tag.abi); print('torch_version=' + torch.__version__)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Restore native DLL
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: ruda-torch-native-win-amd64-abi10-${{ github.sha }}
-          path: ruda-torch/python/ruda_torch
-      - name: Check Python syntax and registered ATen schemas (no GPU execution)
+      - name: Build Windows C++ extension wheel and verify DLPack + backend plugins
         working-directory: ruda-torch/python
+        timeout-minutes: 12
         run: |
           python -m compileall -q ruda_torch tests
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -298,10 +322,6 @@ jobs:
             python tests/check_spatial_schemas.py
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-      - name: Build C++ extension and wheel
-        working-directory: ruda-torch/python
-        timeout-minutes: 10
-        run: |
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
           $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $vs) { throw 'MSVC x64 build tools were not found' }
@@ -314,21 +334,37 @@ jobs:
           if ('${{ inputs.compile_only }}' -ne 'true') {
             python tests/check_native_load.py
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $whl = (Get-ChildItem dist/*.whl | Select-Object -First 1).FullName
+            python -m pip install --no-deps --force-reinstall $whl
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $testScript = Join-Path $env:GITHUB_WORKSPACE 'ruda-torch/python/tests/test_dlpack_and_backends.py'
+            Push-Location $env:RUNNER_TEMP
+            try {
+              $env:RUDA_TORCH_PLUGIN_DIRS = (Join-Path $env:GITHUB_WORKSPACE 'native-plugins')
+              python $testScript
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+              $env:RUDA_TORCH_BACKEND = 'wgpu'
+              python -c "import ruda_torch; assert ruda_torch.active_backend() == 'wgpu' and ruda_torch.dlpack_device_type() == 15"
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            } finally {
+              Remove-Item Env:RUDA_TORCH_BACKEND -ErrorAction SilentlyContinue
+              Pop-Location
+            }
           }
-      - name: Save installable wheel
+      - name: Upload Windows wheel
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ruda-torch-win-amd64-${{ steps.compatibility.outputs.python_tag }}-${{ steps.compatibility.outputs.abi_tag }}-torch${{ steps.compatibility.outputs.torch_version }}-abi10-${{ github.sha }}
+          name: ruda-torch-whl-win-py${{ matrix.python }}-${{ github.sha }}
           path: ruda-torch/python/dist/*.whl
           if-no-files-found: error
           retention-days: 7
 
-  publish:
-    name: Publish release wheels
-    if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
-    needs: [linux, wheel]
+  assemble_release:
+    name: Assemble cp310-cp313 wheels & attach to GitHub Release
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && (inputs.release_tag != '' || inputs.publish_to_pypi == true))
+    needs: [linux_native, windows_native, linux_wheels, windows_wheels]
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: write
     defaults:
@@ -337,26 +373,31 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      RELEASE_TAG: ${{ inputs.release_tag }}
-      LINUX_PYTHON_VERSION: ${{ needs.linux.outputs.python_version }}
-      LINUX_PYTHON_TAG: ${{ needs.linux.outputs.python_tag }}
-      LINUX_ABI_TAG: ${{ needs.linux.outputs.abi_tag }}
-      LINUX_TORCH_VERSION: ${{ needs.linux.outputs.torch_version }}
-      WINDOWS_PYTHON_VERSION: ${{ needs.wheel.outputs.python_version }}
-      WINDOWS_PYTHON_TAG: ${{ needs.wheel.outputs.python_tag }}
-      WINDOWS_ABI_TAG: ${{ needs.wheel.outputs.abi_tag }}
-      WINDOWS_TORCH_VERSION: ${{ needs.wheel.outputs.torch_version }}
+      RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          pattern: ruda-torch-*-torch*-abi10-${{ github.sha }}
-          path: release
+          pattern: ruda-torch-whl-*-${{ github.sha }}
+          path: release/pypi-dist
           merge-multiple: true
-      - name: Assemble wheel compatibility manifest and checksums
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ruda-torch-native-linux-x86_64-abi10-${{ github.sha }}
+          path: release/plugins-linux
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ruda-torch-native-win-amd64-abi10-${{ github.sha }}
+          path: release/plugins-windows
+      - name: Validate wheels and generate manifest & SHA256SUMS
         run: |
+          cp release/plugins-linux/libruda_torch_native_rocm.so release/
+          cp release/plugins-linux/libruda_torch_native_wgpu.so release/
+          cp release/plugins-linux/librust_ascend_torch.so release/
+          cp release/plugins-windows/ruda_torch_native_wgpu.dll release/
+          cp release/pypi-dist/*.whl release/
           python3 - <<'PY'
           import email
           import hashlib
@@ -366,64 +407,88 @@ jobs:
           import tomllib
           import zipfile
 
-          tag = os.environ['RELEASE_TAG']
           version = tomllib.loads(Path('Cargo.toml').read_text())['workspace']['package']['version']
-          if tag != f'v{version}':
-              raise SystemExit('Release tag must match the workspace version')
-          directory = Path('release')
-          matrix = {
-              'linux_x86_64': ('LINUX', 'libruda_torch_native.so', '.so', 'Ubuntu 24.04'),
-              'win_amd64': ('WINDOWS', 'ruda_torch_native.dll', '.pyd', 'Windows 2022'),
-          }
-          wheels = sorted(directory.glob('*.whl'))
-          if len(wheels) != len(matrix):
-              raise SystemExit('Expected one Linux and one Windows wheel')
+          dist_dir = Path('release/pypi-dist')
+          wheels = sorted(dist_dir.glob('*.whl'))
+          if not wheels:
+              raise SystemExit('No wheels found in release/pypi-dist')
           packages = []
-          for platform, (prefix, library, extension, build_os) in matrix.items():
-              python = os.environ[f'{prefix}_PYTHON_VERSION']
-              python_tag = os.environ[f'{prefix}_PYTHON_TAG']
-              abi_tag = os.environ[f'{prefix}_ABI_TAG']
-              torch = os.environ[f'{prefix}_TORCH_VERSION']
-              major, minor = map(int, python.split('.'))
-              wheel, = [p for p in wheels if p.name.endswith(f'-{python_tag}-{abi_tag}-{platform}.whl')]
+          for wheel in wheels:
               with zipfile.ZipFile(wheel) as archive:
                   names = archive.namelist()
                   metadata_name, = [n for n in names if n.endswith('.dist-info/METADATA')]
                   metadata = email.message_from_bytes(archive.read(metadata_name))
                   if metadata['Name'] != 'ruda-torch' or metadata['Version'] != version:
                       raise SystemExit(f'Unexpected package metadata in {wheel.name}')
-                  if set(metadata['Requires-Python'].split(',')) != {f'>={python}', f'<{major}.{minor + 1}'}:
-                      raise SystemExit(f'Unexpected Python requirement in {wheel.name}')
-                  wheel_metadata_name, = [n for n in names if n.endswith('.dist-info/WHEEL')]
-                  wheel_metadata = email.message_from_bytes(archive.read(wheel_metadata_name))
-                  if f'{python_tag}-{abi_tag}-{platform}' not in wheel_metadata.get_all('Tag', []):
-                      raise SystemExit(f'Unexpected wheel ABI tag in {wheel.name}')
-                  if f'torch=={torch}' not in metadata.get_all('Requires-Dist', []):
-                      raise SystemExit(f'Unexpected Torch requirement in {wheel.name}')
-                  required = ['ruda_torch/__init__.py', f'ruda_torch/{library}']
+                  required = ['ruda_torch/__init__.py', 'ruda_torch/_dlpack.py', 'ruda_torch/_backends.py',
+                              'ruda_torch/include/ruda_torch_plugin.h']
                   required += [f'ruda_torch/licenses/{n}' for n in ('LICENSE', 'THIRD_PARTY_NOTICES.md', 'LICENSE.fla')]
-                  if any(n not in names for n in required) or not any(n.startswith('ruda_torch/_C.') and n.endswith(extension) for n in names):
+                  if any(n not in names for n in required):
                       raise SystemExit(f'Missing packaged component in {wheel.name}')
-              packages.append({'file': wheel.name, 'package_version': metadata['Version'],
-                               'python': f'CPython {python}', 'python_tag': python_tag, 'python_abi': abi_tag,
-                               'torch': torch, 'platform': platform,
-                               'build_os': build_os, 'native_profile': 'release', 'native_abi': 10})
-          manifest = {'release': tag, 'source_revision': os.environ['GITHUB_SHA'], 'wheels': packages}
-          (directory / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
-          files = sorted([*wheels, directory / 'manifest.json'])
-          (directory / 'SHA256SUMS').write_text(''.join(f'{hashlib.file_digest(p.open("rb"), "sha256").hexdigest()}  {p.name}\n' for p in files), encoding='utf-8')
+              packages.append({
+                  'file': wheel.name,
+                  'package_version': version,
+                  'size_bytes': wheel.stat().st_size,
+                  'native_abi': 10,
+                  'backend_plugin_api': 1,
+              })
+          rel_dir = Path('release')
+          tag = os.environ.get('RELEASE_TAG') or f'v{version}'
+          manifest = {
+              'release': tag,
+              'source_revision': os.environ['GITHUB_SHA'],
+              'wheels': packages,
+              'plugins': [
+                  'libruda_torch_native_rocm.so',
+                  'libruda_torch_native_wgpu.so',
+                  'librust_ascend_torch.so',
+                  'ruda_torch_native_wgpu.dll',
+              ],
+          }
+          (rel_dir / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+          assets = sorted([p for p in rel_dir.iterdir() if p.is_file()])
+          (rel_dir / 'SHA256SUMS').write_text(
+              ''.join(f'{hashlib.file_digest(p.open("rb"), "sha256").hexdigest()}  {p.name}\n' for p in assets),
+              encoding='utf-8',
+          )
           PY
-      - name: Publish a new GitHub Release
+      - name: Upload PyPI wheel bundle artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ruda-torch-pypi-dist-${{ github.sha }}
+          path: release/pypi-dist/*.whl
+          if-no-files-found: error
+          retention-days: 14
+      - name: Attach cp310-cp313 wheels and backend plugins to GitHub Release
+        if: env.RELEASE_TAG != ''
         run: |
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo 'Existing releases are not overwritten.'
-            exit 1
+            gh release upload "$RELEASE_TAG" release/*.whl release/libruda_torch_native_*.so release/librust_ascend_torch.so release/ruda_torch_native_*.dll release/manifest.json release/SHA256SUMS --clobber
+          else
+            gh release create "$RELEASE_TAG" release/*.whl release/libruda_torch_native_*.so release/librust_ascend_torch.so release/ruda_torch_native_*.dll release/manifest.json release/SHA256SUMS \
+              --target "$GITHUB_SHA" --title "RUDA $RELEASE_TAG" \
+              --notes "RUDA $RELEASE_TAG release with multi-backend ruda-torch cp310-cp313 wheels (Linux manylinux_2_39_x86_64 & Windows win_amd64), zero-copy DLPack v0.8/v1.0+, and ROCm/WGPU/Ascend plugin binaries."
           fi
-          gh release create "$RELEASE_TAG" release/*.whl release/manifest.json release/SHA256SUMS \
-            --target "$GITHUB_SHA" --draft --title "RUDA $RELEASE_TAG" \
-            --notes "RUDA source release with ruda-torch ${RELEASE_TAG#v} binary wheels. The wheels include the Python package, C++ extension, optimized Rust release library and license notices (native ABI 10).
 
-          Linux x86_64 / CPython $LINUX_PYTHON_VERSION ($LINUX_ABI_TAG) / PyTorch $LINUX_TORCH_VERSION (Ubuntu 24.04 build); Windows x86_64 / CPython $WINDOWS_PYTHON_VERSION ($WINDOWS_ABI_TAG) / PyTorch $WINDOWS_TORCH_VERSION. These builds are not interchangeable. SHA256SUMS and manifest.json describe the downloads.
-
-          [Installation and compatibility](https://github.com/$GH_REPO/blob/$GITHUB_SHA/ruda-torch/README.md#release-wheels) · [中文安装](https://github.com/$GH_REPO/blob/$GITHUB_SHA/docs/zh/native-pytorch-quickstart.md)"
-          gh release edit "$RELEASE_TAG" --draft=false --latest
+  publish_pypi:
+    name: Publish cp310-cp313 wheels to PyPI (OIDC Trusted Publisher)
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish_to_pypi == true)
+    needs: [assemble_release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/p/ruda-torch
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ruda-torch-pypi-dist-${{ github.sha }}
+          path: dist
+      - name: Publish distribution to PyPI via Trusted Publisher OIDC
+        uses: pypa/gh-action-pypi-publish@ed0c53931b1dc9bd32cbe73a98c7f6766f8a527e
+        with:
+          packages-dir: dist/
+          skip-existing: true

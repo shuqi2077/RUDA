@@ -15,7 +15,7 @@ fn floats(values:Vec<f32>,shape:impl Into<Shape>,half:bool)->Tensor {
     let shape=shape.into();
     let data=if half {TensorData::new(values.into_iter().map(f16::from_f32).collect::<Vec<_>>(),shape)}
         else {TensorData::new(values,shape)};
-    from_data(data,&CudaDevice::default())
+    from_data(data,&crate::backend_runtime::default_device())
 }
 fn read(t:Tensor)->Vec<f32> {
     let dtype=t.dtype;let d=into_data_sync(t);
@@ -62,8 +62,8 @@ fn v14_gpu_tensorcore_expert_tails() {
     required();let (m,n,k,e)=(19,33,35,4);
     let x=floats((0..m*k).map(|i|(i%17) as f32/17.0-0.5).collect(),[m,k],true);
     let w=floats((0..e*n*k).map(|i|(i%23) as f32/23.0-0.5).collect(),[e,n,k],true);
-    let ids=from_data(TensorData::new((0..m).map(|i|if i<1{1u32}else{2u32}).collect::<Vec<_>>(),[m]),&CudaDevice::default());
-    let offsets=from_data(TensorData::new(vec![0u32,0,1,m as u32,m as u32],[5]),&CudaDevice::default());
+    let ids=from_data(TensorData::new((0..m).map(|i|if i<1{1u32}else{2u32}).collect::<Vec<_>>(),[m]),&crate::backend_runtime::default_device());
+    let offsets=from_data(TensorData::new(vec![0u32,0,1,m as u32,m as u32],[5]),&crate::backend_runtime::default_device());
     let reference=read(grouped_matmul_nt(x.clone(),w.clone(),ids.clone()).unwrap());
     // SAFETY: these explicit device offsets/row IDs have been constructed to agree.
     let result=read(unsafe{grouped_matmul_nt_segmented(x,w,ids,offsets,GroupedStrategy::TensorCore)}.unwrap());

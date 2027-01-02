@@ -4,8 +4,8 @@
 //! SILU_MUL fuses two operators while preserving the intermediate storage cast.
 use super::*;
 use super::graph_contract::{self, NodeSpec, TensorSpec, RMS_NORM, SILU_MUL, NO_WEIGHT};
-use ruda_driver_cuda::graph::CudaGraph;
-use ruda_driver_cuda::interop::{self,StreamCommand};
+use crate::backend_runtime::graph::CudaGraph;
+use crate::backend_runtime::interop::{self,StreamCommand};
 use std::sync::Mutex;
 
 pub(super) static BUILDS: AtomicU64 = AtomicU64::new(0);

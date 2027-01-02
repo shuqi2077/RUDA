@@ -8,7 +8,7 @@
 
 use super::*;
 use super::dash_moe_kernels as dk;
-use ruda_driver_cuda::graph::CudaGraph;
+use crate::backend_runtime::graph::CudaGraph;
 use std::sync::Mutex;
 
 const MAX_PAGES: usize = 64;

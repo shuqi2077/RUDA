@@ -1,0 +1,16 @@
+[package]
+name = "ruda-torch-ascend"
+version = "0.4.0"
+edition = "2024"
+license-file = "../../../LICENSE"
+description = "External Huawei Ascend CANN backend plugin (cdylib) for ruda-torch"
+publish = false
+
+[lib]
+name = "rust_ascend_torch"
+crate-type = ["cdylib"]
+
+[dependencies]
+half = "=2.7.1"
+ruda-core = { path = "../../../ruda-core", default-features = false, features = ["std"] }
+ruda-driver-cann = { path = "../../../ruda-driver/cann", features = ["common-ir"] }

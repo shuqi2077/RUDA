@@ -76,6 +76,41 @@ impl CpuServer {
     }
 }
 
+/// Zero-copy import of an externally owned host buffer into a RUDA CPU [`Handle`].
+///
+/// # Safety
+/// For non-zero `bytes`, `ptr` must point to a valid, initialized allocation of
+/// at least `bytes` bytes that outlives the returned [`Handle`] and all queued
+/// CPU tasks referencing it.
+pub unsafe fn import_external_buffer(
+    client: &ruda::runtime::client::ComputeClient<crate::CpuRuntime>,
+    ptr: *mut u8,
+    bytes: usize,
+) -> Result<ruda::runtime::server::Handle, ServerError> {
+    let stream_id = client.execution_stream();
+    let addr = ptr as usize;
+    ruda_core::device_handle::DeviceHandle::<CpuServer>::new(client.device_id())
+        .submit_blocking(move |server| {
+            let service = server.utilities.service;
+            let stream = server.scheduler.stream(&stream_id);
+            let memory = stream
+                .memory_management
+                .register_external(|storage| unsafe {
+                    storage.register_external(addr as *mut u8, bytes)
+                })?;
+            Ok(ruda::runtime::server::Handle::from_memory(
+                memory,
+                service,
+                stream_id,
+                bytes as u64,
+            ))
+        })
+        .map_err(|e| ServerError::Generic {
+            reason: format!("external CPU buffer import queue failed: {e:?}"),
+            backtrace: BackTrace::capture(),
+        })?
+}
+
 impl ComputeServer for CpuServer {
     type Kernel = Box<dyn RudaTask<CpuCompiler>>;
     type Storage = BytesStorage;

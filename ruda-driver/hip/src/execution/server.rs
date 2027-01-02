@@ -40,6 +40,44 @@ pub struct HipServer {
 // shared across threads without synchronization.
 unsafe impl Send for HipServer {}
 
+/// Zero-copy import of an externally owned HIP device buffer into a RUDA [`Handle`].
+///
+/// # Safety
+/// For non-zero `bytes`, `ptr` must be a valid HIP device address on the target
+/// device and must remain live until the returned [`Handle`] and all queued work
+/// referencing it have completed.
+pub unsafe fn import_external_buffer(
+    client: &ruda::runtime::client::ComputeClient<crate::HipRuntime>,
+    ptr: u64,
+    bytes: usize,
+) -> Result<ruda::runtime::server::Handle, ServerError> {
+    let stream_id = client.execution_stream();
+    ruda_core::device_handle::DeviceHandle::<HipServer>::new(client.device_id())
+        .submit_blocking(move |server| {
+            let size = bytes as u64;
+            let service = server.utilities.service;
+            let mut command = server.command_no_inputs(
+                stream_id,
+                StreamErrorMode {
+                    ignore: true,
+                    flush: false,
+                },
+            )?;
+            let memory = command
+                .streams
+                .current()
+                .memory_management_gpu
+                .register_external(|storage| unsafe { storage.register_external(ptr, size) })?;
+            Ok(ruda::runtime::server::Handle::from_memory(
+                memory, service, stream_id, size,
+            ))
+        })
+        .map_err(|e| ServerError::Generic {
+            reason: format!("external HIP buffer import queue failed: {e:?}"),
+            backtrace: BackTrace::capture(),
+        })?
+}
+
 impl ComputeServer for HipServer {
     type Kernel = Box<dyn RudaTask<HipCompiler>>;
     type Storage = GpuStorage;

@@ -15,7 +15,7 @@ fn floats(v:Vec<f32>,shape:impl Into<Shape>,dtype:DType)->Tensor {
         DType::BF16=>TensorData::new(v.into_iter().map(bf16::from_f32).collect::<Vec<_>>(),shape),
         _=>TensorData::new(v,shape),
     };
-    from_data(data,&CudaDevice::default())
+    from_data(data,&crate::backend_runtime::default_device())
 }
 fn read(t:Tensor)->Vec<f32> {
     let dtype=t.dtype;let data=into_data_sync(t);

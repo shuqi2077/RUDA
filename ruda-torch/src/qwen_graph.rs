@@ -1,6 +1,6 @@
 use super::*;
 use super::qwen_kernels as k;
-use ruda_driver_cuda::graph::CudaGraph;
+use crate::backend_runtime::graph::CudaGraph;
 use std::sync::Mutex;
 
 pub struct NativeQwenGraph { stream: u64, state: Mutex<State> }

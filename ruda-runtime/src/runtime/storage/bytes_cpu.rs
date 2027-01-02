@@ -88,6 +88,7 @@ struct AllocatedBytes {
     ptr: NonNull<u8>,
     layout: Layout,
     borrows: Mutex<Vec<BorrowRegion>>,
+    external: bool,
 }
 
 impl fmt::Debug for AllocatedBytes {
@@ -110,7 +111,7 @@ unsafe impl Sync for AllocatedBytes {}
 
 impl Drop for AllocatedBytes {
     fn drop(&mut self) {
-        if self.layout.size() != 0 {
+        if !self.external && self.layout.size() != 0 {
             // SAFETY: This is the last allocation owner. No guard can outlive
             // it, and ptr/layout are the original alloc_zeroed allocation pair.
             unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
@@ -224,6 +225,11 @@ impl AsMut<[u8]> for BytesWriteGuard {
 }
 
 impl BytesResource {
+    /// Retain the adaptive allocator's address lease for an external pointer owner.
+    pub fn address_pin(&self) -> Option<crate::runtime::memory_management::MemoryResourcePin> {
+        self.pin.clone()
+    }
+
     /// Returns a raw pointer and the checked range length for a kernel/FFI call.
     ///
     /// This does not acquire a safe-access guard. To dereference the pointer,
@@ -267,6 +273,53 @@ impl BytesStorage {
         self.relocation_barrier = Some(Arc::new(barrier));
         self
     }
+    /// Wrap an externally owned host memory buffer without copying or taking
+    /// deallocation ownership.
+    ///
+    /// # Safety
+    /// For non-zero `size`, `ptr` must point to a valid, initialized allocation
+    /// of at least `size` bytes that outlives all [`BytesResource`] handles and
+    /// kernel executions referencing this storage entry.
+    pub unsafe fn register_external(
+        &mut self,
+        ptr: *mut u8,
+        size: usize,
+    ) -> Result<StorageHandle, IoError> {
+        let size_u64 = u64::try_from(size).map_err(|_| IoError::BufferTooBig {
+            size: u64::MAX,
+            backtrace: BackTrace::capture(),
+        })?;
+        let layout = Layout::from_size_align(size, 1).map_err(|_| IoError::BufferTooBig {
+            size: size_u64,
+            backtrace: BackTrace::capture(),
+        })?;
+        let non_null = if size == 0 {
+            NonNull::<u32>::dangling().cast::<u8>()
+        } else {
+            NonNull::new(ptr).ok_or_else(|| IoError::Unknown {
+                description: "external host buffer pointer is null".into(),
+                backtrace: BackTrace::capture(),
+            })?
+        };
+        let id = StorageId::new();
+        self.memory.insert(
+            id,
+            Arc::new(AllocatedBytes {
+                ptr: non_null,
+                layout,
+                borrows: Mutex::new(Vec::new()),
+                external: true,
+            }),
+        );
+        Ok(StorageHandle {
+            id,
+            utilization: StorageUtilization {
+                offset: 0,
+                size: size_u64,
+            },
+        })
+    }
+
     /// Validate an ID and its byte range before exposing a resource.
     pub fn try_get(&self, handle: &StorageHandle) -> Result<BytesResource, BytesAccessError> {
         let allocation = self.memory.get(&handle.id)
@@ -335,7 +388,7 @@ impl ComputeStorage for BytesStorage {
             NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or_else(too_big)?
         };
         self.memory.insert(id, Arc::new(AllocatedBytes {
-            ptr, layout, borrows: Mutex::new(Vec::new()),
+            ptr, layout, borrows: Mutex::new(Vec::new()), external: false,
         }));
         Ok(StorageHandle { id, utilization: StorageUtilization { offset: 0, size } })
     }

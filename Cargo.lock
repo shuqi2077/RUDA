@@ -7834,6 +7834,7 @@ dependencies = [
  "bytes",
  "crc32fast",
  "futures",
+ "libloading 0.8.9",
  "log",
  "rmp-serde",
  "ruda-communication",
@@ -8986,6 +8987,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruda-torch-ascend"
+version = "0.4.0"
+dependencies = [
+ "half",
+ "ruda-core",
+ "ruda-driver-cann",
+]
+
+[[package]]
 name = "ruda-torch-native"
 version = "0.1.0"
 dependencies = [
@@ -8996,7 +9006,11 @@ dependencies = [
  "rublas",
  "ruda",
  "ruda-core",
+ "ruda-driver-cpu",
  "ruda-driver-cuda",
+ "ruda-driver-hip",
+ "ruda-driver-metal",
+ "ruda-driver-wgpu",
  "ruda-fft",
  "ruda-kernel",
  "ruda-optim",

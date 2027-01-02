@@ -142,6 +142,13 @@ impl<T> TracingRankTransport<T> {
         ))
     }
 
+    pub fn with_perfetto(inner: T, path: impl AsRef<Path>) -> io::Result<Self> {
+        Ok(Self::new(
+            inner,
+            Arc::new(super::perfetto::PerfettoTraceSink::create(path)?),
+        ))
+    }
+
     pub fn inner(&self) -> &T {
         &self.inner
     }
@@ -453,28 +460,99 @@ pub fn rank_transport_from_environment<T>(
 where
     T: RankTransport + 'static,
 {
-    let trace_directory = match env::var("GX1_COLLECTIVE_TRACE_DIR") {
-        Ok(value) if value.trim().is_empty() => {
+    let explicit_perfetto = match env::var("RUCCL_PERFETTO_TRACE") {
+        Ok(val) if val.trim().is_empty() => {
             return Err(NetworkError::InvalidConfiguration(
-                "GX1_COLLECTIVE_TRACE_DIR must not be empty".into(),
+                "RUCCL_PERFETTO_TRACE must not be empty".into(),
             ));
         }
-        Ok(value) => PathBuf::from(value),
-        Err(env::VarError::NotPresent) => return Ok(Arc::new(transport)),
+        Ok(val) => Some(PathBuf::from(val)),
+        Err(env::VarError::NotPresent) => None,
         Err(env::VarError::NotUnicode(_)) => {
             return Err(NetworkError::InvalidConfiguration(
-                "GX1_COLLECTIVE_TRACE_DIR is not valid Unicode".into(),
+                "RUCCL_PERFETTO_TRACE is not valid Unicode".into(),
             ));
         }
     };
+
+    let trace_directory = match env::var("RUCCL_TRACE_DIR")
+        .or_else(|e| match e {
+            env::VarError::NotPresent => env::var("GX1_COLLECTIVE_TRACE_DIR"),
+            other => Err(other),
+        }) {
+        Ok(value) if value.trim().is_empty() => {
+            return Err(NetworkError::InvalidConfiguration(
+                "RUCCL_TRACE_DIR must not be empty".into(),
+            ));
+        }
+        Ok(value) => Some(PathBuf::from(value)),
+        Err(env::VarError::NotPresent) => None,
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err(NetworkError::InvalidConfiguration(
+                "RUCCL_TRACE_DIR is not valid Unicode".into(),
+            ));
+        }
+    };
+
+    if explicit_perfetto.is_none() && trace_directory.is_none() {
+        return Ok(Arc::new(transport));
+    }
+
+    let format_mode = env::var("RUCCL_TRACE_FORMAT")
+        .unwrap_or_else(|_| "jsonl".to_owned())
+        .trim()
+        .to_ascii_lowercase();
     let trace_file_id = NEXT_TRACE_FILE_ID.fetch_add(1, Ordering::Relaxed);
-    let path = trace_directory.join(format!(
-        "gxcl-rank-{}-pid-{}-{trace_file_id}.jsonl",
-        transport.rank(),
-        std::process::id()
-    ));
-    let traced = TracingRankTransport::with_jsonl(transport, path)?;
-    Ok(Arc::new(traced))
+    let rank = transport.rank();
+    let pid = std::process::id();
+
+    let mut sinks: Vec<Box<dyn TransportTraceSink>> = Vec::new();
+    if let Some(dir) = &trace_directory {
+        match format_mode.as_str() {
+            "jsonl" => {
+                let p = dir.join(format!("gxcl-rank-{rank}-pid-{pid}-{trace_file_id}.jsonl"));
+                sinks.push(Box::new(JsonlTransportTraceSink::create(p)?));
+            }
+            "perfetto" | "chrome" => {
+                let p = dir.join(format!(
+                    "ruccl-perfetto-rank-{rank}-pid-{pid}-{trace_file_id}.json"
+                ));
+                sinks.push(Box::new(super::perfetto::PerfettoTraceSink::create(p)?));
+            }
+            "both" => {
+                let pj = dir.join(format!("gxcl-rank-{rank}-pid-{pid}-{trace_file_id}.jsonl"));
+                let pp = dir.join(format!(
+                    "ruccl-perfetto-rank-{rank}-pid-{pid}-{trace_file_id}.json"
+                ));
+                sinks.push(Box::new(JsonlTransportTraceSink::create(pj)?));
+                sinks.push(Box::new(super::perfetto::PerfettoTraceSink::create(pp)?));
+            }
+            other => {
+                return Err(NetworkError::InvalidConfiguration(format!(
+                    "RUCCL_TRACE_FORMAT={other:?} must be 'jsonl', 'perfetto', or 'both'"
+                )));
+            }
+        }
+    }
+
+    if let Some(perf_target) = explicit_perfetto {
+        let p = if perf_target.extension().is_some_and(|ext| ext == "json") {
+            perf_target
+        } else {
+            perf_target.join(format!(
+                "ruccl-perfetto-rank-{rank}-pid-{pid}-{trace_file_id}.json"
+            ))
+        };
+        sinks.push(Box::new(super::perfetto::PerfettoTraceSink::create(p)?));
+    }
+
+    let sink: Arc<dyn TransportTraceSink> = if sinks.len() == 1 {
+        let single = sinks.pop().unwrap();
+        Arc::new(super::perfetto::CompositeTraceSink::new(vec![single]))
+    } else {
+        Arc::new(super::perfetto::CompositeTraceSink::new(sinks))
+    };
+    Ok(Arc::new(TracingRankTransport::new(transport, sink)))
 }
 
 fn unix_timestamp_ns() -> u64 {

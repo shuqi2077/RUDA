@@ -10,11 +10,19 @@ _name = torch._C._get_privateuse1_backend_name()
 if _name != "privateuseone":
     raise RuntimeError(f"PrivateUse1 is already registered as {_name}; use a separate process for RUDA")
 
+from ._backends import (
+    BackendPluginInfo,
+    DLPACK_DEVICE_NAMES,
+    discover_backend_libraries as _discover_backend_libraries,
+    inspect_loaded_backend as _inspect_loaded_backend,
+    plugin_header_path,
+    register_backend_plugin,
+    resolve_native_library as _resolve_native_library,
+)
+
+_package_dir = Path(__file__).resolve().parent
 _root = Path(__file__).resolve().parents[3]
-_filename = "ruda_torch_native.dll" if sys.platform == "win32" else "libruda_torch_native.so"
-_packaged_library = Path(__file__).resolve().with_name(_filename)
-_default_library = _packaged_library if _packaged_library.is_file() else _root / "target" / "debug" / _filename
-_library = Path(os.environ.get("RUDA_TORCH_LIBRARY", _default_library))
+_library = _resolve_native_library(_package_dir, _root)
 _dll_directories = []
 if sys.platform == "win32":
     for directory in os.environ.get("RUDA_TORCH_DLL_DIR", "").split(os.pathsep):
@@ -27,8 +35,8 @@ from .math_backend import get_math_backend, set_math_backend, math_backend
 
 if not hasattr(_native, "ruda_torch_abi_version"):
     raise RuntimeError("RUDA native library is outdated; rebuild Rust and C++ extensions")
-_native.ruda_torch_abi_version.restype = ctypes.c_uint32
-if _native.ruda_torch_abi_version() != 10 or getattr(_C, "abi_version", None) != 10:
+_backend_info = _inspect_loaded_backend(_native, _library)
+if _backend_info.abi_version != 10 or getattr(_C, "abi_version", None) != 10:
     raise RuntimeError("RUDA native ABI mismatch; rebuild Rust and C++ extensions")
 
 if sys.platform == "win32":
@@ -49,6 +57,24 @@ if sys.platform == "win32":
 _C.initialize([ctypes.cast(getattr(_native, "ruda_torch_" + name), ctypes.c_void_p).value
                for name in ("alloc", "free", "error", "execute", "transfer", "sync", "fill", "spatial", "addmm", "layer_norm", "rms_norm", "stream", "paged")])
 torch.utils.rename_privateuse1_backend("ruda")
+
+if hasattr(_C, "initialize_backend_plugin"):
+    _name_ptr = (
+        ctypes.cast(_native.ruda_torch_backend_name, ctypes.c_void_p).value
+        if hasattr(_native, "ruda_torch_backend_name")
+        else 0
+    )
+    _dlpack_ptr = (
+        ctypes.cast(_native.ruda_torch_dlpack_device_type, ctypes.c_void_p).value
+        if hasattr(_native, "ruda_torch_dlpack_device_type")
+        else 0
+    )
+    _import_ptr = (
+        ctypes.cast(_native.ruda_torch_import_external, ctypes.c_void_p).value
+        if hasattr(_native, "ruda_torch_import_external")
+        else 0
+    )
+    _C.initialize_backend_plugin(_name_ptr or 0, _dlpack_ptr or 0, _import_ptr or 0)
 
 _device_runtime_available = False
 if hasattr(_native, "ruda_torch_device_runtime_api_version") and hasattr(_C, "initialize_device_runtime"):
@@ -137,8 +163,33 @@ from .device_api import (
     physical_cuda_ordinal_for as _physical_cuda_ordinal_for,
     query_device_count as _query_device_count,
     reset_peak_stats as _reset_peak_stats,
+    set_active_backend_kind as _set_active_backend_kind,
     set_current_device as _set_current_device,
 )
+
+_set_active_backend_kind(_backend_info.name)
+
+
+def active_backend() -> str:
+    """Return the active hardware backend plugin name (e.g. 'cuda', 'rocm', 'metal', 'wgpu', 'cpu', 'ascend')."""
+    return _backend_info.name
+
+
+def backend_info() -> BackendPluginInfo:
+    """Return detailed metadata about the loaded native backend plugin."""
+    return _backend_info
+
+
+def dlpack_device_type() -> int:
+    """Return the DLPack ``DLDeviceType`` code of the active RUDA backend."""
+    return _backend_info.dlpack_device_type
+
+
+def available_backends() -> dict[str, Path]:
+    """Return discovered RUDA backend plugin shared libraries keyed by backend name."""
+    found = _discover_backend_libraries(_package_dir, _root)
+    found.setdefault(_backend_info.name, _backend_info.library_path)
+    return found
 
 
 def is_available():
@@ -912,6 +963,23 @@ from .inference_opt import (
     optimize_transformers_inference,
     sparse_kv_gather_decode_attend,
     warmup,
+)
+
+from ._dlpack import (
+    from_cuda_array_interface,
+    from_dlpack,
+    install_tensor_interop_hooks as _install_tensor_interop_hooks,
+    to_dlpack,
+)
+from .perfetto import (
+    PerfettoProfiler,
+    merge_ruccl_traces_to_perfetto,
+)
+
+_install_tensor_interop_hooks(
+    c_ext=_C,
+    physical_ordinal_fn=_physical_cuda_ordinal,
+    synchronize_fn=synchronize,
 )
 
 if os.environ.get("RUDA_TORCH_TRANSFER_CUDA", "").strip().lower() in ("1", "true", "yes", "on"):

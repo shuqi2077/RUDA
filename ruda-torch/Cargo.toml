@@ -8,12 +8,23 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+default = ["backend-cuda"]
+backend-cuda = ["dep:ruda-driver-cuda"]
+backend-rocm = ["dep:ruda-driver-hip"]
+backend-metal = ["dep:ruda-driver-metal"]
+backend-wgpu = ["dep:ruda-driver-wgpu"]
+backend-cpu = ["dep:ruda-driver-cpu"]
+
 [dependencies]
 half = "=2.7.1"
 ruda = { path = "../ruda", features = ["runtime-default"] }
 ruda-core = { path = "../ruda-core", features = ["std"] }
 ruda-kernel = { path = "../ruda-kernel", features = ["packed-quantization"] }
-ruda-driver-cuda = { path = "../ruda-driver/cuda", features = ["direct-ptx"] }
+ruda-driver-cuda = { path = "../ruda-driver/cuda", features = ["direct-ptx"], optional = true }
+ruda-driver-hip = { path = "../ruda-driver/hip", optional = true }
+ruda-driver-wgpu = { path = "../ruda-driver/wgpu", optional = true }
+ruda-driver-cpu = { path = "../ruda-driver/cpu", optional = true }
 rublas = { path = "../ruBLAS", default-features = false, features = ["std", "tensor-matmul", "tensor-nf4", "tensor-grouped"] }
 rufft = { package = "ruda-fft", path = "../ruFFT", default-features = false, features = ["std", "tensor"] }
 rusolver = { package = "ruda-solver", path = "../ruSOLVER", default-features = false, features = ["tensor"] }
@@ -21,3 +32,6 @@ ruPRIM = { path = "../ruPRIM", default-features = false, features = ["std", "ind
 ruDNN = { path = "../ruDNN", default-features = false, features = ["std", "tensor-convolution", "pooling", "tensor-paged-attention", "tensor-moe", "tensor-gated-delta", "tensor-kda"] }
 ruda-optim = { path = "../ruda-optim", default-features = false, features = ["fused-adamw-device"] }
 ruRAND = { path = "../ruRAND", default-features = false, features = ["std"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+ruda-driver-metal = { path = "../ruda-driver/metal", optional = true }

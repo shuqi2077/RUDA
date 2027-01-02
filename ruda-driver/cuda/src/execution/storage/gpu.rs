@@ -8,6 +8,7 @@ use std::collections::HashMap;
 enum AllocationKind {
     Async,
     Sync,
+    External,
 }
 
 /// Buffer storage for NVIDIA GPUs.
@@ -63,6 +64,24 @@ impl GpuStorage {
         }
     }
 
+    /// Wrap an externally owned CUDA device pointer without taking free ownership.
+    ///
+    /// # Safety
+    /// For non-zero `size`, `ptr` must be a valid CUDA device address reachable
+    /// in this device context that outlives every kernel launch and [`GpuResource`]
+    /// referencing the returned handle.
+    pub unsafe fn register_external(&mut self, ptr: u64, size: u64) -> Result<StorageHandle, IoError> {
+        if size > 0 && ptr == 0 {
+            return Err(IoError::Unknown {
+                description: "external CUDA device pointer is null".into(),
+                backtrace: BackTrace::capture(),
+            });
+        }
+        let id = StorageId::new();
+        self.memory.insert(id, (ptr, AllocationKind::External));
+        Ok(StorageHandle::new(id, StorageUtilization { offset: 0, size }))
+    }
+
     /// Deallocates buffers marked for deallocation.
     ///
     /// This method processes all pending deallocations by freeing the associated GPU memory.
@@ -82,6 +101,7 @@ impl GpuStorage {
                             eprintln!("CUDA free error: {}", e);
                         }
                     }
+                    AllocationKind::External => {}
                 }
             });
     }

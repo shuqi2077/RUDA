@@ -2,7 +2,7 @@ use ruda_core::backtrace::BackTrace;
 use ruda_kernel::dsl::server::IoError;
 use ruda_hip_sys::HIP_SUCCESS;
 use ruda::runtime::storage::{ComputeStorage, StorageHandle, StorageId, StorageUtilization};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::AMD_MAX_BINDINGS;
 
@@ -13,6 +13,7 @@ use crate::AMD_MAX_BINDINGS;
 pub struct GpuStorage {
     mem_alignment: usize,
     memory: HashMap<StorageId, ruda_hip_sys::hipDeviceptr_t>,
+    external: HashSet<StorageId>,
     deallocations: Vec<StorageId>,
     ptr_bindings: PtrBindings,
     stream: ruda_hip_sys::hipStream_t,
@@ -31,6 +32,13 @@ pub struct GpuResource {
     pub size: u64,
 }
 
+impl GpuResource {
+    /// Retain the adaptive allocator's address lease for a foreign pointer owner.
+    pub fn address_pin(&self) -> Option<ruda::runtime::memory_management::MemoryResourcePin> {
+        self.pin.clone()
+    }
+}
+
 impl GpuStorage {
     /// Creates a new [`GpuStorage`] instance for the specified HIP stream.
     ///
@@ -41,10 +49,29 @@ impl GpuStorage {
         Self {
             mem_alignment,
             memory: HashMap::new(),
+            external: HashSet::new(),
             deallocations: Vec::new(),
             ptr_bindings: PtrBindings::new(),
             stream,
         }
+    }
+
+    /// Wrap an externally owned HIP device pointer without taking free ownership.
+    ///
+    /// # Safety
+    /// For non-zero `size`, `ptr` must be a valid HIP device address on this device
+    /// that outlives every kernel launch and [`GpuResource`] referencing it.
+    pub unsafe fn register_external(&mut self, ptr: u64, size: u64) -> Result<StorageHandle, IoError> {
+        if size > 0 && ptr == 0 {
+            return Err(IoError::Unknown {
+                description: "external HIP device pointer is null".into(),
+                backtrace: BackTrace::capture(),
+            });
+        }
+        let id = StorageId::new();
+        self.memory.insert(id, ptr as ruda_hip_sys::hipDeviceptr_t);
+        self.external.insert(id);
+        Ok(StorageHandle::new(id, StorageUtilization { offset: 0, size }))
     }
 
     /// Deallocates buffers marked for deallocation.
@@ -52,7 +79,10 @@ impl GpuStorage {
     /// This method processes all pending deallocations by freeing the associated GPU memory.
     pub fn perform_deallocations(&mut self) {
         for id in self.deallocations.drain(..) {
-            if let Some(ptr) = self.memory.remove(&id) {
+            let is_ext = self.external.remove(&id);
+            if let Some(ptr) = self.memory.remove(&id)
+                && !is_ext
+            {
                 // SAFETY: `ptr` was obtained from a prior `hipMallocAsync` call and has not
                 // been freed yet. `self.stream` is the same stream used for allocation.
                 unsafe {

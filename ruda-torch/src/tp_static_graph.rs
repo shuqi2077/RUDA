@@ -12,7 +12,7 @@
 use super::*;
 use super::graph_contract::{NodeSpec, decode_tp_residual_scalar};
 use super::static_graph::{NativeStaticGraph, execute_on_worker, synchronize_on_worker};
-use ruda_driver_cuda::peer::{MemoryTicket, PeerBuffer, enable_peer_access};
+use crate::backend_runtime::peer::{MemoryTicket, PeerBuffer, enable_peer_access};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 

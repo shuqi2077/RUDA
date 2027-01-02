@@ -64,6 +64,18 @@ pub struct MetalResource {
 unsafe impl Send for MetalResource {}
 unsafe impl Sync for MetalResource {}
 
+impl MetalResource {
+    /// Retain the adaptive allocator's address lease for an external pointer owner.
+    pub fn address_pin(&self) -> Option<MemoryResourcePin> {
+        self.pin.clone()
+    }
+
+    /// Unified-memory CPU/GPU shared virtual address for this slice.
+    pub fn unified_address(&self) -> u64 {
+        (self.buffer.contents().as_ptr() as usize as u64).saturating_add(self.offset)
+    }
+}
+
 #[derive(Debug)]
 pub struct MetalStorage {
     device: Retained<ProtocolObject<dyn MTLDevice>>,

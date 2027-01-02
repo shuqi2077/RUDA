@@ -42,7 +42,7 @@ pub struct WgpuResource {
 }
 
 impl WgpuResource {
-    pub(crate) fn address_pin(&self) -> Option<ruda::runtime::memory_management::MemoryResourcePin> {
+    pub fn address_pin(&self) -> Option<ruda::runtime::memory_management::MemoryResourcePin> {
         self.pin.clone()
     }
 

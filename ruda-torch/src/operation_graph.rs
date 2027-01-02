@@ -1,5 +1,5 @@
 use super::*;
-use ruda_driver_cuda::graph::CudaGraph;
+use crate::backend_runtime::graph::CudaGraph;
 use ruda_kernel::{tensor::RudaTensor,quantization::{float8,packed::{PackedTensor,PackedFormat}}};
 use ruda_core::tensor::Shape;
 use rudnn::{dense_attention as dense,varlen_attention as varlen};

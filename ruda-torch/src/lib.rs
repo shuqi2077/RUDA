@@ -1,9 +1,11 @@
 use ruda_core::future::block_on;
 use half::{bf16, f16};
 use ruda::runtime::server::Handle;
-use ruda_driver_cuda::{CudaDevice, CudaRuntime};
 use ruda_kernel::dsl::prelude::*;
 use std::{cell::RefCell, ffi::CString, panic::AssertUnwindSafe, sync::{OnceLock, atomic::{AtomicU64, Ordering}}};
+
+mod backend_runtime;
+pub(crate) type CudaRuntime = backend_runtime::ActiveRuntime;
 
 mod abi;
 mod allocation;
@@ -229,6 +231,7 @@ pub struct Allocation {
     cross_stream: std::sync::atomic::AtomicBool,
     cached_block: Option<allocation::CachedBlock>,
     direct_reserved_bytes: usize,
+    external_deleter: Option<allocation::ExternalDeleter>,
     _slab_lease: Option<std::sync::Arc<allocation::SlabReservation>>,
     _pin: Option<ruda::runtime::memory_management::MemoryResourcePin>,
 }
@@ -298,21 +301,22 @@ impl View {
 
 fn visible_cuda_ordinals() -> &'static [usize] {
     static ORDINALS: OnceLock<Vec<usize>> = OnceLock::new();
-    ORDINALS.get_or_init(|| match std::env::var("RUDA_TORCH_CUDA_DEVICE") {
-        Ok(value) => value
-            .split(',')
-            .filter(|part| !part.trim().is_empty())
-            .map(|part| {
-                part.trim()
-                    .parse::<usize>()
-                    .expect("RUDA_TORCH_CUDA_DEVICE must be nonnegative CUDA ordinal(s)")
-            })
-            .collect(),
-        Err(std::env::VarError::NotPresent) => {
-            let discovered: Vec<usize> = CudaDevice::enumerate().into_iter().map(|d| d.index).collect();
-            if discovered.is_empty() { vec![0] } else { discovered }
+    ORDINALS.get_or_init(|| {
+        let env_val = std::env::var("RUDA_TORCH_DEVICE")
+            .or_else(|_| std::env::var(backend_runtime::ENV_DEVICE_VAR));
+        match env_val {
+            Ok(value) => value
+                .split(',')
+                .filter(|part| !part.trim().is_empty())
+                .map(|part| {
+                    part.trim()
+                        .parse::<usize>()
+                        .expect("RUDA_TORCH_DEVICE must be nonnegative device ordinal(s)")
+                })
+                .collect(),
+            Err(std::env::VarError::NotPresent) => backend_runtime::enumerate_ordinals(),
+            Err(_) => panic!("RUDA_TORCH_DEVICE must be valid Unicode"),
         }
-        Err(_) => panic!("RUDA_TORCH_CUDA_DEVICE must be valid Unicode"),
     })
 }
 
@@ -344,10 +348,6 @@ fn physical_cuda_ordinal(logical: usize) -> usize {
     ordinals[logical]
 }
 
-fn cuda_device() -> CudaDevice {
-    CudaDevice { index: physical_cuda_ordinal(current_device_ordinal()) }
-}
-
 fn client_for(logical: usize) -> ComputeClient<CudaRuntime> {
     let phys = physical_cuda_ordinal(logical);
     let mut c = CLIENTS.with(|slots| {
@@ -356,7 +356,7 @@ fn client_for(logical: usize) -> ComputeClient<CudaRuntime> {
             slots.resize(logical + 1, None);
         }
         if slots[logical].is_none() {
-            slots[logical] = Some(CudaRuntime::client(&CudaDevice { index: phys }));
+            slots[logical] = Some(backend_runtime::client_for_physical(phys));
         }
         slots[logical].as_ref().unwrap().clone()
     });
@@ -402,13 +402,51 @@ pub extern "C" fn ruda_torch_abi_version() -> u32 { 10 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ruda_torch_math_api_version() -> u32 { 1 }
 
-/// Optional process-local CUDA ordinal query; errors use the existing bridge error channel.
+/// Optional process-local physical device ordinal query; errors use the existing bridge error channel.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ruda_torch_cuda_device_index(index: *mut u32) -> i32 {
     checked(|| {
-        assert!(!index.is_null(), "null CUDA device-index output");
-        let device = u32::try_from(cuda_device().index).expect("CUDA ordinal exceeds uint32");
+        assert!(!index.is_null(), "null device-index output");
+        let phys = physical_cuda_ordinal(current_device_ordinal());
+        let device = u32::try_from(phys).expect("device ordinal exceeds uint32");
         unsafe { *index = device; }
+    })
+}
+
+/// Multi-backend identification and zero-copy external DLPack memory import API.
+#[unsafe(no_mangle)]
+pub extern "C" fn ruda_torch_backend_api_version() -> u32 { 1 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ruda_torch_backend_name() -> *const std::ffi::c_char {
+    backend_runtime::BACKEND_NAME_CSTR.as_ptr()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ruda_torch_dlpack_device_type() -> i32 {
+    backend_runtime::DLPACK_DEVICE_TYPE
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ruda_torch_import_external(
+    ptr: u64,
+    bytes: usize,
+    device_ordinal: u32,
+    deleter: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+    deleter_ctx: *mut std::ffi::c_void,
+    allocation: *mut *mut Allocation,
+) -> i32 {
+    checked(|| {
+        assert!(!allocation.is_null(), "null external allocation output pointer");
+        let dev = device_ordinal as usize;
+        let count = device_count();
+        assert!(dev < count, "RUDA device index {dev} out of range 0..{}", count - 1);
+        let imported = unsafe {
+            self::allocation::import_external(ptr, bytes, dev, deleter, deleter_ctx)
+        };
+        unsafe {
+            *allocation = Box::into_raw(Box::new(imported));
+        }
     })
 }
 

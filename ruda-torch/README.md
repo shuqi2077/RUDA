@@ -1,10 +1,34 @@
 # ruda-torch
 
-Native PyTorch integration for RUDA on NVIDIA GPUs, exposed as `ruda:0` (and `ruda:0..N` for multi-GPU / tensor-parallel execution) through PyTorch's PrivateUse1 backend.
+Native multi-backend PyTorch runtime for RUDA (NVIDIA CUDA Direct-PTX, AMD ROCm, Apple Metal, WebGPU/Vulkan/DX12, CPU, Huawei Ascend CANN, and custom C-ABI accelerator plugins), exposed as `ruda:0` (and `ruda:0..N` for multi-GPU / tensor-parallel execution) through PyTorch's `PrivateUse1` backend with bidirectional zero-copy DLPack (`v0.8` & `v1.0+`) and `__cuda_array_interface__` v3 interop.
 
-- Rust package: `ruda-torch-native` (`cdylib`, not published to crates.io).
-- Python package: `ruda-torch`; import: `ruda_torch`.
-- Rust/C++ bridge: **ABI 10**. Rebuild both components together after an ABI change.
+- Rust packages: `ruda-torch-native` (built-in `backend-cuda`, `backend-rocm`, `backend-metal`, `backend-wgpu`, `backend-cpu`) and `ruda-torch-ascend` (`librust_ascend_torch.so` external plugin).
+- External plugin C header: `ruda-torch/include/ruda_torch_plugin.h` (`ruda_torch.plugin_header_path()`).
+- Python package: `ruda-torch` (`cp310`, `cp311`, `cp312`, `cp313`); import: `ruda_torch`.
+- Rust/C++ bridge: **ABI 10** + **Backend Plugin API 1**. Rebuild matching components together after an ABI change.
+
+## Multi-Backend Selection & Zero-Copy DLPack
+
+```python
+import os
+os.environ["RUDA_TORCH_BACKEND"] = "auto"  # or "cuda" | "rocm" | "metal" | "wgpu" | "cpu" | "ascend" | "<custom_plugin>"
+
+import torch
+import ruda_torch
+
+print("Active backend:", ruda_torch.active_backend(), "DLPack type:", ruda_torch.dlpack_device_type())
+
+# Zero-copy DLPack export (ruda:0 -> PyTorch CUDA / CuPy / JAX / Triton)
+x = torch.randn(4, 4, device="ruda:0")
+ext = torch.from_dlpack(x)          # 0 bytes copied, shares identical device pointer!
+assert ext.data_ptr() == x.data_ptr()
+
+# Zero-copy DLPack import (PyTorch CUDA / CuPy / JAX / DLPack capsule -> ruda:0)
+y = ruda_torch.from_dlpack(ext)     # 0 bytes copied, executes RUDA kernels directly on foreign memory!
+assert y.data_ptr() == ext.data_ptr()
+```
+
+External out-of-tree hardware plugins implementing `ruda_torch_plugin.h` can also be registered programmatically prior to import or via `RUDA_TORCH_PLUGIN_DIRS` / `RUDA_TORCH_LIBRARY` / Python entry-point group `ruda_torch.backends`.
 
 ## Build and install
 

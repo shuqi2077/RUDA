@@ -91,6 +91,11 @@ pub(super) struct CachedBlock {
     pin: Option<MemoryResourcePin>,
 }
 
+pub(super) struct ExternalDeleter {
+    pub callback: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+    pub context: usize,
+}
+
 #[derive(Default)]
 struct DeviceBlockPool {
     by_stream_size: BTreeMap<(u64, usize), Vec<CachedBlock>>,
@@ -208,17 +213,15 @@ fn raw_alloc_with_retry(
 ) -> (Handle, u64, Option<MemoryResourcePin>) {
     match c.try_empty_with_resource(bytes) {
         Ok((handle, resource)) => {
-            let ptr = resource.resource().ptr;
-            let pin = resource.resource().address_pin();
+            let (ptr, pin) = crate::backend_runtime::extract_resource_address(&resource);
             (handle, ptr, pin)
         }
         Err(_) => {
             let _ = empty_cache(Some(device));
             let (handle, resource) = c
                 .try_empty_with_resource(bytes)
-                .expect("RUDA CUDA allocation failed");
-            let ptr = resource.resource().ptr;
-            let pin = resource.resource().address_pin();
+                .expect("RUDA device allocation failed");
+            let (ptr, pin) = crate::backend_runtime::extract_resource_address(&resource);
             (handle, ptr, pin)
         }
     }
@@ -302,6 +305,7 @@ pub(super) fn allocate(bytes: usize) -> (Allocation, u64) {
                     cross_stream: AtomicBool::new(false),
                     cached_block: None,
                     direct_reserved_bytes: 0,
+                    external_deleter: None,
                     _slab_lease: Some(slab.reservation.clone()),
                     _pin: slab.pin.clone(),
                 },
@@ -353,6 +357,7 @@ pub(super) fn allocate(bytes: usize) -> (Allocation, u64) {
                 cross_stream: AtomicBool::new(false),
                 cached_block: Some(block),
                 direct_reserved_bytes: 0,
+                external_deleter: None,
                 _slab_lease: None,
                 _pin: pin,
             },
@@ -376,11 +381,40 @@ pub(super) fn allocate(bytes: usize) -> (Allocation, u64) {
             cross_stream: AtomicBool::new(false),
             cached_block: None,
             direct_reserved_bytes: physical,
+            external_deleter: None,
             _slab_lease: None,
             _pin: pin,
         },
         address,
     )
+}
+
+pub(super) unsafe fn import_external(
+    ptr: u64,
+    bytes: usize,
+    device: usize,
+    callback: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+    context: *mut std::ffi::c_void,
+) -> Allocation {
+    let c = client_for(device);
+    let stream = streams::current_for(device);
+    let handle = unsafe { crate::backend_runtime::import_external_handle(&c, ptr, bytes) }
+        .unwrap_or_else(|e| panic!("{e}"));
+    Allocation {
+        handle,
+        bytes,
+        device,
+        stream,
+        cross_stream: AtomicBool::new(false),
+        cached_block: None,
+        direct_reserved_bytes: 0,
+        external_deleter: Some(ExternalDeleter {
+            callback,
+            context: context as usize,
+        }),
+        _slab_lease: None,
+        _pin: None,
+    }
 }
 
 impl Allocation {
@@ -393,6 +427,15 @@ impl Allocation {
 
 impl Drop for Allocation {
     fn drop(&mut self) {
+        if let Some(ext) = self.external_deleter.take() {
+            if async_dispatch_enabled() {
+                streams::device_sync_for(self.device);
+            }
+            if let Some(cb) = ext.callback {
+                unsafe { cb(ext.context as *mut std::ffi::c_void) };
+            }
+            return;
+        }
         let dev_ledger = ledger(self.device);
         dev_ledger.sub_allocated(self.bytes);
         if let Some(block) = self.cached_block.take() {

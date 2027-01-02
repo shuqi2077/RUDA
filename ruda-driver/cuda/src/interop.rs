@@ -165,3 +165,23 @@ pub fn record_allocation(device: DeviceId, stream: u64, handle: Handle) -> Resul
             backtrace: BackTrace::capture(),
         })?
 }
+
+/// Zero-copy import of an externally owned CUDA device buffer into a RUDA [`Handle`].
+///
+/// # Safety
+/// For non-zero `bytes`, `ptr` must be a valid CUDA device address in the target
+/// device context and must remain live until the returned [`Handle`] and all
+/// queued work referencing it have completed.
+pub unsafe fn import_external_buffer(
+    client: &ruda::runtime::client::ComputeClient<crate::CudaRuntime>,
+    ptr: u64,
+    bytes: usize,
+) -> Result<Handle, ServerError> {
+    let stream = client.execution_stream();
+    DeviceHandle::<CudaServer>::new(client.device_id())
+        .submit_blocking(move |s| unsafe { s.interop_import_external(stream, ptr, bytes) })
+        .map_err(|e| ServerError::Generic {
+            reason: format!("external CUDA buffer import queue failed: {e:?}"),
+            backtrace: BackTrace::capture(),
+        })?
+}

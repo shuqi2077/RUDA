@@ -43,6 +43,30 @@ impl DedicatedAllocations {
         Ok(handle)
     }
 
+    pub(crate) fn register_external(
+        &mut self,
+        storage_handle: StorageHandle,
+    ) -> Result<ManagedMemoryHandle, IoError> {
+        let size = storage_handle.size();
+        if size > self.max_alloc_size {
+            return Err(IoError::BufferTooBig {
+                size,
+                backtrace: BackTrace::capture(),
+            });
+        }
+        let index = u32::try_from(self.slices.len()).map_err(|_| IoError::Unknown {
+            description: "Dedicated allocation table is full".into(),
+            backtrace: BackTrace::capture(),
+        })?;
+        let mut slice = Slice::new(storage_handle, 0);
+        slice.mapped = true;
+        slice.storage.utilization = StorageUtilization { offset: 0, size };
+        slice.descriptor().update_location(MemoryLocation::dedicated(index));
+        let handle = slice.handle.clone();
+        self.slices.push(slice);
+        Ok(handle)
+    }
+
     pub(crate) fn find(&self, binding: &ManagedMemoryBinding) -> Result<&Slice, IoError> {
         self.slices.get(binding.descriptor().slice())
             .filter(|slice| slice.descriptor() == binding.descriptor())

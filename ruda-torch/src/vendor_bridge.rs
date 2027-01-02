@@ -1,5 +1,5 @@
 use super::*;
-use ruda_driver_cuda::interop;
+use crate::backend_runtime::{extract_resource_address, interop};
 
 type Callback = unsafe extern "C" fn(usize, *const usize, usize, usize) -> i32;
 
@@ -26,8 +26,13 @@ pub unsafe extern "C" fn ruda_torch_vendor_scope(
         let resources: Vec<_> = views.iter().map(|v|
             c.get_resource(v.handle.clone()).expect("vendor allocation dependency failed")
         ).collect();
-        let _pins: Vec<_> = resources.iter().map(|r| r.resource().address_pin()).collect();
-        let pointers: Vec<usize> = resources.iter().map(|r| r.resource().ptr as usize).collect();
+        let mut _pins = Vec::with_capacity(resources.len());
+        let mut pointers = Vec::with_capacity(resources.len());
+        for r in &resources {
+            let (addr, pin) = extract_resource_address(r);
+            _pins.push(pin);
+            pointers.push(addr as usize);
+        }
         unsafe {
             interop::native_scope(c.device_id(), stream, move |scope| {
                 let code = callback(scope.stream, pointers.as_ptr(), pointers.len(), opaque);

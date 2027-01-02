@@ -31,7 +31,19 @@ _stats_lock = threading.Lock()
 _peak_workspace_bytes = 0
 _cuda_driver_lock = threading.Lock()
 _cuda_driver_handle: Any = False
-_props_cache: dict[int, RudaDeviceProperties] = {}
+_hip_driver_lock = threading.Lock()
+_hip_driver_handle: Any = False
+_props_cache: dict[tuple[str, int], RudaDeviceProperties] = {}
+_active_backend_kind: str = "cuda"
+
+
+def set_active_backend_kind(kind: str) -> None:
+    global _active_backend_kind
+    _active_backend_kind = kind.strip().lower() or "cuda"
+
+
+def get_active_backend_kind() -> str:
+    return _active_backend_kind
 
 
 def _load_cuda_driver():
@@ -247,32 +259,135 @@ def _query_cuda_properties(index: int) -> RudaDeviceProperties | None:
     )
 
 
-def get_device_properties_for(index: int, *, physical_index: int | None = None) -> RudaDeviceProperties:
+def _load_hip_driver():
+    global _hip_driver_handle
+    with _hip_driver_lock:
+        if _hip_driver_handle is not False:
+            return _hip_driver_handle
+        candidates = (
+            ("amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll")
+            if sys.platform == "win32"
+            else ("libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so")
+        )
+        for lib_name in candidates:
+            try:
+                drv = ctypes.CDLL(lib_name)
+                drv.hipMemGetInfo.argtypes = [
+                    ctypes.POINTER(ctypes.c_size_t),
+                    ctypes.POINTER(ctypes.c_size_t),
+                ]
+                drv.hipMemGetInfo.restype = ctypes.c_int
+                _hip_driver_handle = drv
+                return drv
+            except OSError:
+                continue
+        _hip_driver_handle = None
+        return None
+
+
+def get_device_properties_for(
+    index: int,
+    *,
+    physical_index: int | None = None,
+    backend: str | None = None,
+) -> RudaDeviceProperties:
+    kind = (backend or _active_backend_kind or "cuda").strip().lower()
     hw_index = int(index) if physical_index is None else int(physical_index)
-    cached = _props_cache.get(hw_index)
+    cache_key = (kind, hw_index)
+    cached = _props_cache.get(cache_key)
     if cached is not None:
         return cached
-    queried = _query_cuda_properties(hw_index)
+
+    queried: RudaDeviceProperties | None = None
+    if kind == "cuda":
+        queried = _query_cuda_properties(hw_index)
+    elif kind in ("rocm", "hip"):
+        free_b, total_b = ctypes.c_size_t(0), ctypes.c_size_t(0)
+        drv = _load_hip_driver()
+        if drv is not None:
+            drv.hipMemGetInfo(ctypes.byref(free_b), ctypes.byref(total_b))
+        queried = RudaDeviceProperties(
+            name=f"RUDA ROCm Device {hw_index}",
+            major=9,
+            minor=4,
+            total_memory=int(total_b.value),
+            multi_processor_count=1,
+            warp_size=64,
+        )
+    elif kind == "metal":
+        queried = RudaDeviceProperties(
+            name=f"RUDA Apple Metal Device {hw_index}",
+            major=9,
+            minor=0,
+            total_memory=0,
+            multi_processor_count=1,
+            is_integrated=1,
+            warp_size=32,
+        )
+    elif kind in ("ascend", "cann"):
+        queried = RudaDeviceProperties(
+            name=f"RUDA Ascend NPU {hw_index}",
+            major=9,
+            minor=0,
+            total_memory=0,
+            multi_processor_count=1,
+            warp_size=32,
+        )
+    elif kind == "cpu":
+        import os as _os
+        queried = RudaDeviceProperties(
+            name="RUDA Native CPU",
+            major=9,
+            minor=0,
+            total_memory=0,
+            multi_processor_count=max(1, _os.cpu_count() or 1),
+            is_integrated=1,
+            warp_size=1,
+        )
+    elif kind == "wgpu":
+        queried = RudaDeviceProperties(
+            name=f"RUDA WebGPU Device {hw_index}",
+            major=8,
+            minor=0,
+            total_memory=0,
+            multi_processor_count=1,
+            warp_size=32,
+        )
+
     if queried is None:
         queried = RudaDeviceProperties(
-            name=f"RUDA Virtual Device {index}",
+            name=f"RUDA {kind.upper()} Device {index}",
             major=9,
             minor=0,
             total_memory=0,
             multi_processor_count=1,
         )
-    _props_cache[hw_index] = queried
+    _props_cache[cache_key] = queried
     return queried
 
 
-def mem_get_info_for(index: int, *, physical_index: int | None = None) -> tuple[int, int]:
-    drv = _load_cuda_driver()
-    if drv is not None and hasattr(drv, "cuMemGetInfo_v2"):
-        free_b = ctypes.c_size_t(0)
-        total_b = ctypes.c_size_t(0)
-        if drv.cuMemGetInfo_v2(ctypes.byref(free_b), ctypes.byref(total_b)) == 0:
-            return int(free_b.value), int(total_b.value)
-    props = get_device_properties_for(index, physical_index=physical_index)
+def mem_get_info_for(
+    index: int,
+    *,
+    physical_index: int | None = None,
+    backend: str | None = None,
+) -> tuple[int, int]:
+    kind = (backend or _active_backend_kind or "cuda").strip().lower()
+    if kind == "cuda":
+        drv = _load_cuda_driver()
+        if drv is not None and hasattr(drv, "cuMemGetInfo_v2"):
+            free_b = ctypes.c_size_t(0)
+            total_b = ctypes.c_size_t(0)
+            if drv.cuMemGetInfo_v2(ctypes.byref(free_b), ctypes.byref(total_b)) == 0:
+                return int(free_b.value), int(total_b.value)
+    elif kind in ("rocm", "hip"):
+        drv = _load_hip_driver()
+        if drv is not None:
+            free_b = ctypes.c_size_t(0)
+            total_b = ctypes.c_size_t(0)
+            if drv.hipMemGetInfo(ctypes.byref(free_b), ctypes.byref(total_b)) == 0:
+                return int(free_b.value), int(total_b.value)
+    props = get_device_properties_for(index, physical_index=physical_index, backend=kind)
     return props.total_memory, props.total_memory
 
 

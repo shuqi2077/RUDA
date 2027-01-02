@@ -571,6 +571,7 @@ struct Argument {
 };
 
 #include "scientific_bridge.inc"
+#include "dlpack_bridge.inc"
 #include "blas_bridge.inc"
 #include "linalg_bridge.inc"
 #include "fft_bridge.inc"
@@ -1779,5 +1780,32 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.attr("graph_extremum_api_version") = 1;
   m.attr("graph_pack_api_version") = 1;
   m.attr("graph_segment_api_version") = 1;
+  m.attr("backend_plugin_api_version") = 1;
+  m.def("initialize_backend_plugin", [](uintptr_t name_fn, uintptr_t dlpack_type_fn, uintptr_t import_fn) {
+    TORCH_CHECK(allocate_native, "initialize core RUDA ABI before backend plugin hooks");
+    if (name_fn) backend_name_native = reinterpret_cast<BackendNameFn>(name_fn);
+    if (dlpack_type_fn) dlpack_device_type_native = reinterpret_cast<DlpackDeviceTypeFn>(dlpack_type_fn);
+    if (import_fn) import_external_native = reinterpret_cast<ImportExternalFn>(import_fn);
+  });
+  m.def("active_backend_name", []() { return std::string(active_backend_name()); });
+  m.def("active_dlpack_device_type", []() { return active_dlpack_device_type(); });
+  m.def("supports_external_import", []() { return import_external_native != nullptr; });
+  m.def("export_dlpack", &export_ruda_dlpack,
+        pybind11::arg("tensor"),
+        pybind11::arg("dl_device_type"),
+        pybind11::arg("dl_device_id"),
+        pybind11::arg("versioned") = false,
+        pybind11::arg("is_copied") = false);
+  m.def("import_dlpack", &import_ruda_dlpack_capsule,
+        pybind11::arg("capsule"),
+        pybind11::arg("logical_device") = 0,
+        pybind11::arg("copy") = std::nullopt);
+  m.def("import_external_pointer", &import_ruda_external_pointer,
+        pybind11::arg("ptr"),
+        pybind11::arg("sizes"),
+        pybind11::arg("strides"),
+        pybind11::arg("dtype"),
+        pybind11::arg("logical_device") = 0,
+        pybind11::arg("owner") = pybind11::none());
   m.def("synchronize", synchronize, pybind11::call_guard<pybind11::gil_scoped_release>());
 }

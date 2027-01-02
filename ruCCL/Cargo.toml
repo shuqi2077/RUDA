@@ -50,6 +50,9 @@ default-features = false
 [dependencies.crc32fast]
 version = "=1.5.1"
 
+[dependencies.libloading]
+version = "=0.8.9"
+
 [dependencies.serde_json]
 version = "1.0"
 

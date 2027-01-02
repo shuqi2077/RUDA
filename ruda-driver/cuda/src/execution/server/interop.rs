@@ -467,4 +467,27 @@ impl CudaServer {
         command.streams.gc(GcTask::new(handle, event));
         Ok(())
     }
+
+    pub(crate) unsafe fn interop_import_external(
+        &mut self,
+        stream_id: StreamId,
+        ptr: u64,
+        bytes: usize,
+    ) -> Result<Handle, ServerError> {
+        let size = bytes as u64;
+        let service = self.utilities.service;
+        let mut command = self.command_no_inputs(
+            stream_id,
+            StreamErrorMode {
+                ignore: true,
+                flush: false,
+            },
+        )?;
+        let memory = command
+            .streams
+            .current()
+            .memory_management_gpu
+            .register_external(|storage| unsafe { storage.register_external(ptr, size) })?;
+        Ok(Handle::from_memory(memory, service, stream_id, size))
+    }
 }

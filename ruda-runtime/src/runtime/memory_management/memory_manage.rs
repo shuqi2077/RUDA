@@ -563,6 +563,24 @@ impl<Storage: ComputeStorage> MemoryManagement<Storage> {
         }
     }
 
+    /// Register an externally owned [`StorageHandle`] as a non-relocatable dedicated allocation.
+    pub fn register_external(
+        &mut self,
+        build: impl FnOnce(&mut Storage) -> Result<StorageHandle, IoError>,
+    ) -> Result<ManagedMemoryHandle, IoError> {
+        if self.capture_allocations_forbidden {
+            return Err(IoError::Unknown {
+                description: "Cannot import an external allocation during allocation-free graph capture".into(),
+                backtrace: BackTrace::capture(),
+            });
+        }
+        if self.recording.is_empty() {
+            self.dedicated.reclaim(&mut self.storage);
+        }
+        let storage_handle = build(&mut self.storage)?;
+        self.dedicated.register_external(storage_handle)
+    }
+
     /// Whether an adaptive reservation may relocate existing data. Queued-command
     /// backends must submit their pending encoders before calling `reserve` here.
     pub fn relocation_pending(&self, size: u64) -> bool {

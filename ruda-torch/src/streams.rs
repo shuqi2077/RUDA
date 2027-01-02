@@ -1,7 +1,7 @@
 //! Per-device thread-local stream selection, backed by real RUDA physical streams/events.
 use super::*;
 use ruda_core::stream_id::StreamId;
-use ruda_driver_cuda::interop::{self, StreamCommand};
+use crate::backend_runtime::interop::{self, StreamCommand};
 
 thread_local! {
     static CURRENT: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
