@@ -59,8 +59,13 @@ def prepare():
     if git("status", "--porcelain"):
         raise RuntimeError("Release preparation requires a clean checkout")
     initial_main = git("ls-remote", "origin", "refs/heads/main").split()[0]
+    base_head = git("rev-parse", "HEAD")
     update_versions()
     commit_versions()
+    if git("rev-parse", "HEAD") != base_head:
+        git("reset", "--soft", base_head)
+        if git("diff", "--cached", "--name-only"):
+            git("commit", "-m", "chore: update crate versions")
     revision = git("rev-parse", "HEAD")
     if git("ls-remote", "origin", "refs/heads/main").split()[0] != initial_main:
         return superseded()
