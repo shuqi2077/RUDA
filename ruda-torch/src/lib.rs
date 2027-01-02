@@ -1076,6 +1076,42 @@ pub extern "C" fn ruda_torch_counter(index: u32) -> u64 {
     }
 }
 
+#[cfg(target_vendor = "apple")]
+mod apple_mach_header_shim {
+    /// Mach-O 64-bit header + `LC_UUID` load command satisfying `buildid::build_id()`
+    /// when `ruda-torch-native` is linked as a `cdylib` (`-dynamiclib`).
+    #[repr(C, align(8))]
+    pub struct MachExecuteHeaderShim {
+        pub magic: u32,
+        pub cputype: i32,
+        pub cpusubtype: i32,
+        pub filetype: u32,
+        pub ncmds: u32,
+        pub sizeofcmds: u32,
+        pub flags: u32,
+        pub reserved: u32,
+        pub cmd: u32,
+        pub cmdsize: u32,
+        pub uuid: [u8; 16],
+    }
+
+    #[unsafe(no_mangle)]
+    #[allow(non_upper_case_globals)]
+    pub static _mh_execute_header: MachExecuteHeaderShim = MachExecuteHeaderShim {
+        magic: 0xfeed_facf,
+        cputype: 0x0100_000c,
+        cpusubtype: 0,
+        filetype: 2,
+        ncmds: 1,
+        sizeofcmds: 24,
+        flags: 0,
+        reserved: 0,
+        cmd: 0x1b,
+        cmdsize: 24,
+        uuid: *b"ruda-torch-0400\0",
+    };
+}
+
 #[cfg(test)]
 mod v14_gpu_tests;
 #[cfg(test)]
