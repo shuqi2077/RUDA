@@ -1678,7 +1678,7 @@ impl<C: RankTransport> RdmaRankTransport<C> {
 
         let engine: Box<dyn RdmaDataPlane> = match IbVerbsFabric::open(rank, world, &config) {
             Ok(hw) => Box::new(hw),
-            Err(err) if config.allow_simulated_fallback => {
+            Err(_err) if config.allow_simulated_fallback => {
                 Box::new(SimulatedRdmaFabric::new(unique_id, rank, world, &config))
             }
             Err(err) => {

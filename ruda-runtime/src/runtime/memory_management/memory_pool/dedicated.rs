@@ -5,7 +5,7 @@ use super::{ManagedMemoryBinding, ManagedMemoryHandle, PageMapping, Slice, calcu
 use crate::runtime::{
     memory_management::{MemoryLocation, MemoryUsage},
     server::IoError,
-    storage::{ComputeStorage, StorageUtilization},
+    storage::{ComputeStorage, StorageHandle, StorageUtilization},
 };
 
 pub(crate) struct DedicatedAllocations {

@@ -51,13 +51,13 @@ impl<D> RankCommunicator<D> {
             "rdma" | "ibverbs" | "gpudirect_rdma" => {
                 let cfg = RdmaConfig::from_environment(rails);
                 let rdma = RdmaRankTransport::connect_over_control(session, unique_id, cfg)?;
-                let tuning = base_tuning.with_transport(CollectiveTransport::Rdma);
+                let tuning = base_tuning.with_transport(CollectiveTransport::Rdma)?;
                 Self::from_transport_with_tuning(initialize, rdma, tuning, queue_name)
             }
             "p2p" | "ipc" | "ipc_p2p" | "nvlink" | "pcie_peer" => {
                 let cfg = PciePeerConfig::from_environment(rails);
                 let p2p = PciePeerTransport::connect_over_control(session, unique_id, cfg)?;
-                let tuning = base_tuning.with_transport(CollectiveTransport::PciePeer);
+                let tuning = base_tuning.with_transport(CollectiveTransport::PciePeer)?;
                 Self::from_transport_with_tuning(initialize, p2p, tuning, queue_name)
             }
             "auto" => {
@@ -66,7 +66,7 @@ impl<D> RankCommunicator<D> {
                     if let Ok(rdma) =
                         RdmaRankTransport::connect_over_control(session, unique_id, cfg)
                     {
-                        let tuning = base_tuning.with_transport(CollectiveTransport::Rdma);
+                        let tuning = base_tuning.with_transport(CollectiveTransport::Rdma)?;
                         return Self::from_transport_with_tuning(
                             initialize, rdma, tuning, queue_name,
                         );
@@ -78,7 +78,7 @@ impl<D> RankCommunicator<D> {
                 }
                 let cfg = PciePeerConfig::from_environment(rails);
                 let p2p = PciePeerTransport::connect_over_control(session, unique_id, cfg)?;
-                let tuning = base_tuning.with_transport(CollectiveTransport::PciePeer);
+                let tuning = base_tuning.with_transport(CollectiveTransport::PciePeer)?;
                 Self::from_transport_with_tuning(initialize, p2p, tuning, queue_name)
             }
             _ => Self::from_session(initialize, session, queue_name),
