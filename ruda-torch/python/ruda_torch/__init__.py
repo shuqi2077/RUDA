@@ -955,15 +955,17 @@ from .transformers_context_parallel import (ContextParallelCausalLM, shard_conte
     context_parallel_cross_entropy, context_parallel_router_loss, register_transformers_ring_attention)
 from .deepseek_mtp import (DeepseekMtpForCausalLM,DeepseekMtpPredictor,DeepseekMtpTrainingOutput,DeepseekMtpTrainer,
                           load_deepseek_mtp,parallelize_deepseek_mtp)
+from . import cuda_compat as _cuda_compat_mod
 from .cuda_compat import (
     cuda_compat,
-    enable_unsloth_compat,
     is_cuda_compat_enabled,
     remap_cuda_device,
     restore_cuda,
     suspend_cuda_compat,
     transfer_to_ruda,
 )
+if hasattr(_cuda_compat_mod, "enable_unsloth_compat"):
+    enable_unsloth_compat = _cuda_compat_mod.enable_unsloth_compat
 from .inference_opt import (
     OptimizationReport,
     infer_unlimited_ocr_batch,
