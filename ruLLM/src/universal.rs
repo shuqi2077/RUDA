@@ -2010,7 +2010,7 @@ mod tests {
                 &[2, 3, 4],
                 GreedyGenerationConfig {
                     max_new_tokens: 3,
-                    eos_token_ids: vec![99],
+                    eos_token_ids: vec![15],
                 },
                 &device,
             )
@@ -2065,7 +2065,7 @@ mod tests {
                 &[1, 3],
                 GreedyGenerationConfig {
                     max_new_tokens: 2,
-                    eos_token_ids: vec![99],
+                    eos_token_ids: vec![11],
                 },
                 &device,
             )
@@ -2116,7 +2116,7 @@ mod tests {
                 &[1, 2],
                 GreedyGenerationConfig {
                     max_new_tokens: 2,
-                    eos_token_ids: vec![99],
+                    eos_token_ids: vec![9],
                 },
                 &device,
             )
@@ -2164,7 +2164,7 @@ mod tests {
                 &[1, 2],
                 GreedyGenerationConfig {
                     max_new_tokens: 2,
-                    eos_token_ids: vec![99],
+                    eos_token_ids: vec![9],
                 },
                 &device,
             )
