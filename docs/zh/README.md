@@ -10,13 +10,13 @@
 
 | 我想做什么 | 阅读路径 |
 | --- | --- |
-| 运行第一个 GPU Kernel | [安装与快速开始](getting-started.md) → [编程指南](programming-guide.md) |
-| 在 `ruda:0` 上使用 PyTorch | [原生 PyTorch 快速上手](native-pytorch-quickstart.md) → [原生 API](native-pytorch-api.md) |
-| 安装 v0.4.0 wheel 或使用压缩量化 | [Release 安装](../../ruda-torch/README.md#release-wheels) → [GPTQ／GGUF 与量化 KV](native-pytorch-api.md#packed-量化与权重导入) |
-| 使用矩阵、稀疏或神经网络算子 | [计算库](libraries/README.md) → [张量与框架](tensor-framework.md) |
-| 训练模型、累积梯度与保存状态 | [训练与状态保存](training.md) |
-| 使用 LoRA 或 NF4 微调本地模型 | [微调与恢复](finetuning.md) |
-| 加载本地模型、生成文本或处理图片 | [模型加载与推理](model-inference.md) |
+| 在 `ruda:0..N` 上运行 PyTorch 或零改动接管 `.cuda()` 模型（零 `nvcc`） | [原生 PyTorch 快速上手](native-pytorch-quickstart.md) → [原生 API](native-pytorch-api.md) |
+| 用纯 Rust 编写零 `nvcc` Direct-PTX 或跨芯片 GPU Kernel | [安装与快速开始](getting-started.md) → [编程指南](programming-guide.md) |
+| 在华为昇腾 NPU（`910B` / `310P` / `950DT`）上推理与训练 | [昇腾编译器与 CANN 执行](ascend-guide.md) → [`rust-ascend`](https://github.com/shuqi2077/rust-ascend) |
+| 安装 v0.4.0 wheel 或使用 INT2–INT8 / FP4 / FP8 压缩量化 | [Release 安装](../../ruda-torch/README.md#release-wheels) → [GPTQ／GGUF 与量化 KV](native-pytorch-api.md#packed-量化与权重导入) |
+| 调用矩阵、MoE、RDMA 集合通信或可微分科学计算库 | [计算库](libraries/README.md) → [张量与框架](tensor-framework.md) |
+| 混合精度训练、多卡并行（IPC/NVLink/RDMA）与断点恢复 | [训练与状态保存](training.md) → [Python 并行训练](parallel-and-data.md) |
+| 使用 LoRA/NF4 微调或本地服务化推理（`Qwen3.5` / `Qwen4` / `Llama`） | [微调与恢复](finetuning.md) → [模型加载与推理](model-inference.md) |
 
 ## 入门
 

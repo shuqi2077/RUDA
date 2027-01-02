@@ -19,19 +19,15 @@
 
 ## 2. NVIDIA 環境を準備する
 
-Rust/Cargo、プラットフォーム用のリンカー ツールチェーン、NVIDIA GPU ドライバー、および CUDA ツールキットが必要です。 CUDA バックエンドには、NVRTC とツールキットのビルド依存関係が含まれています。直接 PTX を有効にしても、それらは削除されません。
+Direct-PTX 経路（`RUDA_CUDA_COMPILER=ptx`）では、Rust/Cargo、プラットフォーム用のリンカー ツールチェーン、および NVIDIA GPU ドライバーのみが必要です（**CUDA Toolkit や `nvcc` のインストールは不要です**）。`RUDA_CUDA_COMPILER=nvrtc` を明示的に選択する場合のみ、CUDA Toolkit（NVRTC）が必要になります。
 
-ソース ルートから環境を確認します。
+環境を確認します。
 
 ```powershell
 rustc --version --verbose
 cargo --version
 nvidia-smi
-nvcc --version
-cargo metadata --no-deps --format-version 1 --offline --locked
 ```
-
-これらのコマンドは、Ruda をコンパイルしません。 `--offline` では、解決に必要な依存関係をローカルにキャッシュする必要があります。
 
 `CUDA_PATH` を設定して、CUDA ツールキット ルートを選択します。 Windows では、複数のバージョンを含む親ではなく、インストールされているバージョンのディレクトリを指します。 [CUDA インストール パス インターフェイス](../../ruda-driver/cuda/src/lib.rs) を参照してください。
 

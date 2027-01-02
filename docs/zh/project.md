@@ -1,129 +1,137 @@
-# Ruda — Rust 高性能计算库
+# Ruda — 全栈 Rust GPU 高性能计算与跨芯片原生 PyTorch 后端
+
+![Rust](https://img.shields.io/badge/Rust-2024_Edition-orange?logo=rust&logoColor=white)
+[![Release](https://img.shields.io/github/v/release/shuqi2077/RUDA?color=brightgreen)](https://github.com/shuqi2077/RUDA/releases/tag/v0.4.0)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/shuqi2077/RUDA/blob/main/examples/notebooks/ruda_colab_quickstart.ipynb)
+[![License: Apache-2.0 (No-Claude)](https://img.shields.io/badge/License-Apache--2.0_(No--Claude)-blue.svg)](../../LICENSE)
 
 [English](../../README.md) | **简体中文** | [日本語](../ja/project.md) | [Deutsch](../de/project.md) | [Русский](../ru/project.md)
 
-Ruda 是 Rust 高性能计算库，正在构建从 GPU Kernel、编译器、运行时到数学计算、张量与模型的完整软件栈。
+**[官方网站](https://shuqi2077.github.io/RUDA/zh/) · [中文文档总览](README.md) · [v0.4.0 预编译 Wheel 下载](https://github.com/shuqi2077/RUDA/releases/tag/v0.4.0) · [昇腾配套栈 rust-ascend](https://github.com/shuqi2077/rust-ascend)**
 
-Ruda 面向 PTX、HIP 及自有 ISA 构建 Rust 编译与执行路径，同时保留 CUDA C++ 编译路径。通过底层受控的 `unsafe` 封装与上层 Rust 类型系统、所有权及借用机制，兼顾底层性能控制与上层内存安全。
+**Ruda** 是全栈纯 Rust GPU 高性能计算生态与跨芯片原生 PyTorch 后端：用类型安全的纯 Rust 编写设备内核，**无需安装 `nvcc` 或 `NVRTC`** 直接编译至 **NVIDIA PTX 8.0+**（涵盖 Hopper `wgmma` 与 Blackwell `tcgen05`），并统一支持 **华为昇腾 CANN（`910B` / `310P` / `950DT`）、AMD HIP/ROCm、Apple Metal、WebGPU/SPIR-V 与主机 CPU**；既可在纯 Rust 中调用九大领域与科学计算库（`ruBLAS`、`ruDNN`、`ruLLM`、`ruCCL`、`ruSOLVER`、`ruINTEGRATE`、`ruFFT`、`ruSPARSE`、`ruTENSOR`），也可在 PyTorch 中通过 `device="ruda:0"` 或一行 `ruda_torch.transfer_to_ruda()` 零改代码加速现有 `.cuda()` 模型。
 
-## 快速开始
+---
 
-需要 Git、Rust/Cargo、链接工具链、NVIDIA GPU 及驱动和 CUDA Toolkit。安装详情见[环境配置](getting-started.md)。
+## 为什么选择 RUDA？
 
-### 使用已发布的 crate
+| 核心能力 | RUDA v0.4.0 已交付实现 |
+| --- | --- |
+| **零 `nvcc` / 零 `NVRTC` 直编 PTX** | 纯 Rust 进程内毫秒级直出 PTX 8.0+，原生覆盖 **Hopper SM90 异步 `wgmma` + TMA**、**Blackwell SM100 `tcgen05`** 线程束特化 GEMM 流水线、FP8 / NVFP4 / MXFP4 块缩放矩阵指令及跨进程磁盘缓存，同时保留可选 NVRTC C++ 路径。 |
+| **跨芯片原生 PyTorch 后端（`ruda:0..N`）** | 注册独立 `PrivateUse1` 运行时 `ruda_torch`，支持多后端切换（`cuda`/`rocm`/`metal`/`wgpu`/`cpu`/`ascend`/C 插件）、**双向零拷贝 DLPack**、**4096 节点 `StaticGraph`**（含 Two-Shot TP AllReduce）、`ruda_torch.compile`、`ruda-triton` 内核下沉，以及一行 `transfer_to_ruda()` 零改动接管现有 `.cuda()` 脚本。 |
+| **华为昇腾 NPU 原生全栈支持** | 同一套 Rust Kernel IR 直编昇腾 `910B1..B4` / `310P3` / `950DT`（CCE/SIMT/BF16 Cube），联动 [`rust-ascend` v0.4.0](https://github.com/shuqi2077/rust-ascend) 提供硬件融合 FlashAttention、Paged KV + INT4/W8A8 Qwen3/Llama 推理、原生 HCCL 可微分集合通信及 `torch_npu` 零拷贝挂载。 |
+| **竞赛级 LLM 与 MoE 推理引擎** | 原生 Rust Paged GQA/MLA、Split-KV 解码、滑动窗口 Flash Prefill、**Grouped-FP8 DashMoE 专家融合**、INT2–INT8 GPTQ/GGUF 与量化 KV 注意力，以及 `ruLLM` OpenAI 兼容服务（Qwen2 / Qwen3.5 / Qwen4 GGUF）。 |
+| **RDMA 分布式与可微分科学计算** | `ruCCL` 原生支持 CUDA IPC/NVLink P2P 与 `ibverbs` RDMA 跨机通信；`ruSOLVER`（实数/复数 LU、Cholesky、QR、SVD、稀疏 LU、分布式 CG 及解析反向梯度）与 `ruINTEGRATE`（数值积分、RK45、刚性 BDF1）直接桥接 `ruda-autodiff` 与 `torch.linalg` / `torch.fft`。 |
 
-在应用的 `Cargo.toml` 中添加 [CUDA 后端](https://crates.io/crates/ruda-driver-cuda)：
+---
 
-```toml
-[dependencies]
-ruda-driver-cuda = { version = "0.4", features = ["direct-ptx"] }
-```
+## 一眼看懂：零改动接管 PyTorch 或纯 Rust 直出 PTX
 
-以下示例从源码目录运行。
-
-### 克隆源码
-
-```sh
-git clone https://github.com/shuqi2077/RUDA.git
-cd RUDA
-```
-
-### 运行 GPU Kernel
-
-在终端中选择直接 PTX 编译器：
-
-```sh
-# Bash
-export RUDA_CUDA_COMPILER=ptx
-export RUDA_PTX_VERSION=8.0
-```
-
-```powershell
-# PowerShell
-$env:RUDA_CUDA_COMPILER = 'ptx'
-$env:RUDA_PTX_VERSION = '8.0'
-```
-
-然后构建并运行示例：
-
-```sh
-cargo run --release --locked -p ruda-driver-cuda --features direct-ptx --example ptx-runtime
-```
-
-示例在 GPU 上执行 FP32 加法，打印 `PASS` 行及编译缓存计数。请选择 GPU 和驱动支持的 [PTX 版本](ptx.md)。
-
-### 使用 ruLLM 生成文本
-
-将本地 Qwen3.5-0.8B 模型放在 `./models/qwen35`，或将以下路径替换为自己的模型目录。仓库不包含模型文件，准备方式见[模型配置](model-inference.md#准备本地模型)。
-
-```sh
-cargo run --release --locked -p ruda-llm --features nvidia-ptx --example qwen35_generate -- ./models/qwen35 "The capital of France is" 8 1
-```
-
-示例打印生成文本及 token ID。若要改用 CUDA C++ / NVRTC 路径，在运行任一示例前将 `RUDA_CUDA_COMPILER` 设为 `nvrtc`。
-
-### 使用原生 PyTorch 后端
-
-`ruda-torch` 在 NVIDIA GPU 上注册 PyTorch 原生设备 `ruda:0`（及多卡 `ruda:0..N`）。安装 PyTorch、setuptools 并准备 C++20 编译器后，沿用上面的 PTX 环境设置，在仓库根目录执行以下命令。Windows 使用 x64 MSVC 开发者终端。
-
-```sh
-cargo build --locked -p ruda-torch-native
-python -m pip install --no-build-isolation --no-deps -e ./ruda-torch/python
-```
-
-默认加载器会自动找到上述 debug 构建。使用 release 构建或其他位置的动态库时，将 `RUDA_TORCH_LIBRARY` 设为其路径。Rust 动态库与 C++ 扩展必须同时使用 **ABI 10**，升级时一起重建。
+**1. 在 PyTorch 中使用 `ruda:0`、零拷贝 DLPack 或一行接管 `.cuda()` 模型：**
 
 ```python
 import torch
 import ruda_torch
 
-x = torch.arange(4, dtype=torch.float32).to("ruda:0")
-print((x + x).cpu())
+# 原生 ruda:0 执行 + 双向零拷贝 DLPack 显存共享
+x = torch.randn(1024, 1024, device="ruda:0", dtype=torch.float16)
+w = torch.randn(1024, 1024, device="ruda:0", dtype=torch.float16)
+y = torch.mm(x, w)
+assert torch.from_dlpack(y).data_ptr() == y.data_ptr()
+
+# 一行代码将未修改的 Hugging Face .cuda() 模型重定向至 RUDA（可选自动融合 MoE / GQA）
+with ruda_torch.cuda_compat():
+    z = torch.randn(4, 4).cuda()  # 实际分配并执行在 ruda:0
 ```
 
-[v0.4.0](https://github.com/shuqi2077/RUDA/releases/tag/v0.4.0) 提供包含 Python 包、C++ 扩展和 Rust 原生库的 Linux／Windows x86_64 wheel（也可直接通过 [Google Colab 快速体验 Notebook](https://colab.research.google.com/github/shuqi2077/RUDA/blob/main/examples/notebooks/ruda_colab_quickstart.ipynb) 在线运行）。wheel 均要求 CPython 3.13；Linux 使用 PyTorch `2.10.0+cu126`（Ubuntu 24.04 构建），Windows 使用 `2.13.0+cu130`。Python 子包版本为 `ruda-torch==0.4.0`；安装命令与兼容要求见 [Release 安装](../../ruda-torch/README.md#release-wheels)。`ruda-torch-native` 由源码构建，不作为 crates.io 包提供。
+**2. 用纯 Rust 编写跨芯片 GPU Kernel（`#[ruda(launch)]` → Direct-PTX / HIP / Metal / WGPU / 昇腾 CCE）：**
 
-## 软件栈组织
+```rust
+use ruda::prelude::*;
 
-一个仓库，多个职责清晰的 crate。从领域计算库到上层框架，按层组织、协同开发。
+#[ruda(launch)]
+fn saxpy(a: f32, x: &Array<f32>, y: &Array<f32>, out: &mut Array<f32>) {
+    if ABSOLUTE_POS < out.len() {
+        out[ABSOLUTE_POS] = a * x[ABSOLUTE_POS] + y[ABSOLUTE_POS];
+    }
+}
+```
 
-| 层 | 组件 |
+---
+
+## 快速开始
+
+### 方式 A：60 秒安装预编译 `ruda-torch` Wheel（无需本地编译 Rust / C++，无需 `nvcc`）
+
+可直接点击 **[在 Google Colab 在线运行](https://colab.research.google.com/github/shuqi2077/RUDA/blob/main/examples/notebooks/ruda_colab_quickstart.ipynb)**，或直接安装 [RUDA v0.4.0](https://github.com/shuqi2077/RUDA/releases/tag/v0.4.0) 预编译包（内置 **ABI 10** Release 原生库；源码与 CI 构建同时支持 CPython `3.10–3.13`）：
+
+```sh
+# Linux x86_64（Ubuntu 24.04，CPython 3.13，PyTorch 2.10.0+cu126）
+export RUDA_CUDA_COMPILER=ptx RUDA_PTX_VERSION=8.0
+python -m pip install 'torch==2.10.0+cu126' --index-url https://download.pytorch.org/whl/cu126
+python -m pip install https://github.com/shuqi2077/RUDA/releases/download/v0.4.0/ruda_torch-0.4.0-cp313-cp313-linux_x86_64.whl --no-deps
+```
+
+```powershell
+# Windows x86_64（CPython 3.13，PyTorch 2.13.0+cu130）
+$env:RUDA_CUDA_COMPILER = 'ptx'; $env:RUDA_PTX_VERSION = '8.0'
+python -m pip install 'torch==2.13.0+cu130' --index-url https://download.pytorch.org/whl/cu130
+python -m pip install https://github.com/shuqi2077/RUDA/releases/download/v0.4.0/ruda_torch-0.4.0-cp313-cp313-win_amd64.whl --no-deps
+```
+
+兼容细节与 SHA-256 校验见 [Release 安装说明](../../ruda-torch/README.md#release-wheels)、[Linux/Colab 预编译包](../../ruda-torch/README.md#linuxcolab-precompiled-bundle) 及 [原生 PyTorch 快速上手](native-pytorch-quickstart.md)。
+
+### 方式 B：在 Rust 项目中引入已发布 Crate（零 `nvcc`）
+
+```sh
+cargo add ruda --features cuda,direct-ptx
+```
+
+直接依赖 [CUDA 驱动后端](https://crates.io/crates/ruda-driver-cuda) 时，在 `Cargo.toml` 中配置 `ruda-driver-cuda = { version = "0.4", features = ["direct-ptx"] }`，并在运行环境设置 `RUDA_CUDA_COMPILER=ptx` 与驱动支持的 `RUDA_PTX_VERSION`（详见 [安装与快速开始](getting-started.md) 及 [PTX 后端参考](ptx.md)）。
+
+### 方式 C：从源码运行内核、大模型推理与基准套件
+
+```sh
+git clone https://github.com/shuqi2077/RUDA.git
+cd RUDA
+export RUDA_CUDA_COMPILER=ptx RUDA_PTX_VERSION=8.0
+
+# 1. 运行 Direct-PTX 内核与持久化编译缓存验证
+cargo run --release --locked -p ruda-driver-cuda --features direct-ptx --example ptx-runtime
+
+# 2. 使用 ruLLM 运行本地 Qwen3.5 / Qwen4 GGUF 推理（见 model-inference.md）
+cargo run --release --locked -p ruda-llm --features nvidia-ptx --example qwen35_generate -- ./models/qwen35 "The capital of France is" 8 1
+```
+
+---
+
+## 软件栈分层架构
+
+全工作区除底层驱动与 DSL 边界外强制启用 `unsafe_code = "forbid"`，并对跨步字节区间、向量对齐与设备缓冲区生命周期做严格边界校验：
+
+| 层级 | 组件 |
 | --- | --- |
 | 公共契约 | `ruda-core` |
-| 编译与 Kernel | `ruda-compiler`、`ruda-kernel`、宏组件 |
-| 运行时与驱动后端 | `ruda`、`ruda-driver-cuda/cpu/wgpu/hip` |
-| 领域计算库 | ruBLAS、ruDNN、ruPRIM、ruFFT、ruRAND、ruSPARSE |
-| 集合通信 | ruCCL、`ruda-communication` |
-| 张量与框架 | `ruda-tensor*`、`ruda-autodiff`、`ruda-fusion` |
-| PyTorch 接入 | `ruda-torch-native`（Rust）、`ruda_torch`（Python） |
-| 模型与数据 | `ruda-model`、`ruda-nn`、`ruda-optim`、`ruda-store`、`ruda-dataset` |
+| 编译器与内核前端 | `ruda-compiler`（Direct-PTX、C++/NVRTC、SPIR-V、WGSL、MLIR、昇腾 CCE）、`ruda-kernel`、`ruda-triton` |
+| 运行时与硬件驱动 | `ruda`、`ruda-driver-cuda`、`ruda-driver-hip`、`ruda-driver-metal`、`ruda-driver-wgpu`、`ruda-driver-cpu`、`ruda-driver-cann` |
+| 领域计算库 | [ruBLAS](libraries/rublas.md)、[ruDNN](libraries/rudnn.md)、[ruPRIM](libraries/ruprim.md)、[ruFFT](libraries/rufft.md)、[ruRAND](libraries/rurand.md)、[ruSPARSE](libraries/rusparse.md)、[ruTENSOR](libraries/rutensor.md) |
+| 数值与科学计算 | [ruSOLVER](libraries/rusolver.md)、[ruINTEGRATE](libraries/ruintegrate.md)（详见 [扩展范围](libraries/science-extended.md)） |
+| 分布式集合通信 | [ruCCL](libraries/ruccl.md)（IPC/NVLink P2P、`ibverbs` RDMA、昇腾 HCCL 契约）、`ruda-communication` |
+| 张量与自动微分 | `ruda-tensor*`、`ruda-autodiff`、`ruda-fusion` |
+| 原生 PyTorch 运行时 | `ruda-torch-native`、`ruda-torch-ascend`、`ruda_torch`（Python `cp310–cp313`，多卡 `ruda:0..N`） |
+| 模型、训练与服务 | `ruLLM`（[推理指南](model-inference.md)）、`ruda-train`、`ruda-model`、`ruda-nn`、`ruda-optim`、`ruda-onnx`、`ruda-store`、`ruda-dataset` |
 
-## 原生 GPU 推理
+---
 
-- **算子**：原生 PyTorch 矩阵运算接入 ruBLAS；保留 FP16/BF16 存储的计算路径、末轴融合 LayerNorm/RMSNorm，以及线程束并行 Softmax/归约，减少中间张量和独立内核提交。
-- **分页 GQA 与 MLA**：ruDNN 公共内核直接读取物理 KV 页，处理变长 prefill/decode。`ruda_torch.PagedAttentionPlan` 支持 `splits=1..32`、FP32 分段结果合并及工作区复用，默认 `splits=1`；共享缓存写入仍保留写时复制保护。
-- **MoE**：分组 sigmoid 路由与分段专家矩阵乘直接使用设备端专家偏移。FP16/BF16 Tensor Core 路径需显式选择，现有专家入口默认保留标量 GPU 策略。 固定选择的路由权重与专家投影还提供一阶训练，路由权重梯度和专家权重梯度使用 FP32；详见 [ruDNN](libraries/rudnn.md) 与[分组反向](libraries/rublas.md)。
-- **流与事件**：`ruda_torch.Stream`、`Event` 和 `record_stream` 接入原生运行时。默认同步提交；在首次原生提交前设置 `RUDA_TORCH_ASYNC=1` 可启用异步提交。显式同步和主机回读仍等待完成。
+## 文档导航与参与
 
-浮点缓存分页注意力要求连续、同精度、同设备和同执行队列的 FP32/FP16/BF16 张量，支持前向与一阶反向，不支持任意外部掩码。PyTorch 默认采用原子历史梯度；`backward_strategy="ordered"` 选择无原子路径。有序历史行缓存和物理页压缩需显式启用。MLA/MoE 是可复用组件，完整模型适配仍需提供投影、位置编码、路由参数和缓存所有权管理。
-
-[Packed 量化](native-pytorch-api.md#packed-量化与权重导入) 提供 INT2/3/4/5/6/8、FP4／FP8 Linear／Embedding、标准 GPTQ v1/v2、常用 GGUF 导入、校准与 affine QAT。[量化 KV 注意力](native-pytorch-api.md#量化-kv-注意力) 直接读取压缩 MHA／GQA／MLA 缓存，仅用于推理。Release 附带的 [A100 调优表](stack-autotuning.md#发布的-a100-调优表) 受精确缓存键及有效期约束，并非同型号 GPU 即可通用。
-
-## 通向硬件
-
-- **NVIDIA GPU**：默认使用 CUDA C++ → NVRTC → PTX 编译路径，同时提供显式选择的 IR → PTX 直接生成路径，均通过 NVIDIA 驱动执行。
-- **更多执行后端**：CPU、WGPU 与 HIP 已有后端源码，具体支持范围见[兼容性说明](compatibility.md)。
-
-## 探索与参与
-
-- [Ruda 文档](README.md)：快速开始、编程指南、编译器、API 参考与计算库手册。
-- [NVIDIA 演示](getting-started.md)：了解示例与运行条件。
-- [贡献指南](CONTRIBUTING.md)：参与算子、编译器、运行时和框架开发。
-
-如果你关心 Rust、GPU Kernel、编译器或高性能计算，欢迎一起把这套软件栈做深、做快。
+- [中文文档总目录](README.md)：按任务索引的快速上手、编译器手册、API 签名与计算库参考。
+- [原生 PyTorch API](native-pytorch-api.md) 与 [LoRA / NF4 微调指南](finetuning.md)：混合精度训练、量化导入与断点恢复。
+- [昇腾 NPU 编译器与 CANN 执行](ascend-guide.md)：`910B / 310P / 950DT` 编译缓存、量化推理与 `torch_npu` 互操作。
+- [全栈自动调优](stack-autotuning.md) 与 [贡献指南](CONTRIBUTING.md)。
 
 ## 来源与许可
 
-[第三方许可声明](../../THIRD_PARTY_NOTICES.md)
+第三方致谢与上游版权声明（含 CubeCL、Burn、FlashInfer、SageAttention 与 Reference-LAPACK）见 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。
 
 项目自身有权授权的 Ruda 原创软件代码采用 [Apache 2.0 + NO CLAUDE License (ApacheNC-2.0)](../../LICENSE)。第三方文件继续适用其原有许可；迁入组件中的 `MIT OR Apache-2.0` 声明不会被根许可证覆盖。

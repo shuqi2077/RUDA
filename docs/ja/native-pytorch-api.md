@@ -4,7 +4,7 @@
 
 ## 数学バックエンドの選択
 
-以下は現在の `main` ソースビルドの API で、古い `v0.1.96` wheel には含まれません。既定は native RUDA です。import 前の `RUDA_TORCH_MATH_BACKEND=ruda` または `nvidia` で初期値を指定できます。`get_math_backend()` は現在の context の選択を返し、`set_math_backend(name)` は変更前の名前を返します。`math_backend(name)` は終了時や例外時に元の選択を復元する context manager です。
+以下は `ruda-torch` `v0.4.0+` および現在の `main` ビルドで利用できます。既定は native RUDA です。import 前の `RUDA_TORCH_MATH_BACKEND=ruda` または `nvidia` で初期値を指定できます。`get_math_backend()` は現在の context の選択を返し、`set_math_backend(name)` は変更前の名前を返します。`math_backend(name)` は終了時や例外時に元の選択を復元する context manager です。
 
 NVIDIA 経路は RUDA の allocation と device service 上で cuBLAS／cuBLASLt、cuSOLVER、cuFFT を呼びます。`torch.cuda` への変換でも、すべての演算のリダイレクトでもありません。ライブラリ不足や未対応の明示的 NVIDIA 経路はエラーになります。
 

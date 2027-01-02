@@ -1,164 +1,98 @@
-# 昇腾编译器与 CANN 执行
+# 昇腾 NPU 编译器、CANN 运行时与大模型推理
 
-[文档首页](README.md) · [编译器指南](compiler-guide.md) · [English](../en/ascend-guide.md)
+[文档首页](README.md) · [编译器指南](compiler-guide.md) · [rust-ascend 仓库](https://github.com/shuqi2077/rust-ascend) · [English](../en/ascend-guide.md)
 
-## 选择执行接口
+RUDA 为华为昇腾 NPU（**`Ascend 910B1..B4` (`dav-c220`)、`Ascend 310P3` (`dav-m200`) 与 `Ascend 950DT` (`dav-c310`)**）提供完整的纯 Rust 编译、分布式训练与量化大模型推理软件栈，涵盖全栈运行时 [`rust-ascend` v0.4.0](https://github.com/shuqi2077/rust-ascend)、`ruda-torch-ascend` PyTorch 后端插件、`torch_npu` / DLPack 零拷贝互操作桥接，以及主仓内置的 `ruda-compiler/ascend` CCE 代码生成器。
 
-| 组件 | 职责 |
-| --- | --- |
-| `ruda-compiler/ascend` | 将公共 `KernelDefinition` IR 降为 CCE 设备源码 |
-| `ruda-driver-cann/common-ir` | 通过 `CannProgram` 加载匹配的原生构建物 |
-| `CannSession`、`CannTensor` | 持有或借用 CANN 执行上下文，管理设备张量 |
-| `ruda-ascend-kernels` | 原生 BF16 矩阵内核的结构化 Rust 设备程序 |
-| `rublas::cann` | 使用 CANN 张量层的矩阵库入口 |
+---
 
-本指南描述 RUDA 仓库内的昇腾实现。公共 IR 路径以 `Ascend950DT`／`dav-c310` 为目标，编译过程如下：
+## 1. 架构分层与执行入口
+
+| 层级 | 组件 / 仓库 | 核心能力 |
+| --- | --- | --- |
+| **全栈昇腾运行时与大模型推理引擎** | [`rust-ascend` v0.4.0](https://github.com/shuqi2077/rust-ascend) | 通过 `aclrtGetSocName()` 自动探测 `910B1..B4`、`310P3` 与 `950DT`，支持跨进程持久化二进制缓存（`~/.cache/rust-ascend`）、`Autodiff<RudaAscend>`、硬件融合 `"BNSD"` FlashAttention、Paged KV-Cache 以及零 Python 依赖的 `INT4`/`INT8`/`W8A8` Qwen3 & Llama SafeTensors 流式推理 |
+| **PyTorch 与 `torch_npu` 零拷贝互操作** | `ruda-torch-ascend`（`ruda-torch/plugins/ascend`）与 `rust_ascend::interop` | 通过 `RUDA_TORCH_BACKEND=ascend` 将 PyTorch `ruda:0` 负载跑在昇腾上，支持 **DLPack v1.0** 零拷贝导入导出，或通过 `AscendRuntime::attach_external` 零拷贝挂载进已有 `torch_npu` 进程替换慢算子 |
+| **原生 HCCL 可微分集合通信** | `rust_ascend::distributed`（`HcclCommunicator`） | 无需主机内存周转的原生 NPU `HCCL`（`all_reduce`、`all_gather`、`reduce_scatter`、`broadcast`），无缝衔接 `Autodiff` 与 `Fp32MasterOptimizer` 混合精度训练 |
+| **公共 Kernel IR → CCE 编译器** | `ruda-compiler/ascend` 与 `rust-ascend-compiler` | 将同一套 RUDA `KernelDefinition` IR 降级为昇腾 CCE（覆盖 **Vector Map**、**32-Lane 行归约**与 **SIMT**），并内置纯 Rust 编写的 **BF16 Cube 矩阵乘生成器**（`ruda-ascend-kernels`） |
 
 ```text
-KernelDefinition → AscendCompiler → kernel.asc
-                 → CANN Bisheng → LLD → kernel.o + kernel.ruda
-                 → CannProgram → device execution
+#[ruda] Kernel IR / RUDA Tensor / PyTorch (ruda:0)
+        │
+        ├──► AscendCompiler（Vector Map · 32-Lane Row · SIMT · BF16 Cube）
+        │         └──► CANN Bisheng + ld.lld ──► 跨进程磁盘 ELF 缓存 (~/.cache/rust-ascend)
+        │
+        └──► RudaAscend / ACLNN / 融合 FlashAttention / PagedKvPool / 原生 HCCL
+                  └──► Ascend 910B1..B4 · Ascend 310P3 · Ascend 950DT
 ```
 
-Bisheng 编译生成的 CCE 源码，而不是 Rust 直接生成昇腾 ISA。`CannSession` 是显式执行接口，不是通用 `ruda_tensor::Backend`，也不会自动接入 PyTorch/autograd。它的 ACLNN 张量方法、原生 BF16 矩阵程序和公共 IR 向量程序属于不同执行路径。
+---
 
-## 生成 Map 内核
+## 2. 开箱即用的大模型推理、FlashAttention 与分布式训练（`rust-ascend` v0.4.0）
 
-在用于编译的机器上，从 RUDA 源码根目录执行：
-
-```bash
-cargo run --locked -p ruda-compiler --no-default-features --features ascend --example ascend_ir -- --op mul --elements 7 --out ./ascend-mul-ir
-```
-
-输出目录必须尚不存在，命令生成：
-
-| 文件 | 内容 |
-| --- | --- |
-| `kernel.asc` | 生成的 CCE 源码 |
-| `kernel.contract` | 目标、入口、绑定字节数与启动配置 |
-| `kernel.common-ir.txt` | 公共 IR 表示 |
-
-这些是编译器输出，不是可加载的原生目标文件。逻辑元素数量已经特化到编译契约中，七个元素与八个元素需要不同契约。
-
-所有 Map 绑定都是含 `elements` 个元素的连续 FP32 数组。输入输出顺序如下：
-
-| 操作名 | 输入 | 输出 |
-| --- | --- | --- |
-| `copy` | X | Y |
-| `add`, `mul` | X, Z | Y |
-| `silu` | X | Y |
-| `silu_mul` | X, Z | Y |
-| `silu_backward` | X, dY | dX |
-| `silu_mul_backward` | X, Z, dY | dX, dZ |
-
-## 构建原生构建物
-
-在安装了匹配 CANN 工具链的 Linux 编译机上，从 RUDA 根目录执行：
-
-```bash
-python3 tools/ascend/build_common_ir.py --toolkit "$ASCEND_HOME_PATH" --op mul --elements 7 --out ./ascend-mul-7
-```
-
-将 `ASCEND_HOME_PATH` 设置为已安装的工具链根目录，或把该值替换为明确路径。构建器要求存在 `bin/bisheng`、`bin/ld.lld` 和 SDK 的 `kernel_operator.h`。它调用 Rust emitter，编译、链接后生成 `kernel.o` 和 `kernel.ruda`。输出目录需为新目录，构建器拒绝覆盖已有构建物。
-
-`--emit-only` 跳过 Bisheng／LLD，但仍会编译并运行 Rust emitter，不生成可加载的 `kernel.ruda`。
-
-## 在应用中加载和执行
-
-将应用目录放在 `RUDA` checkout 旁，依赖配置为：
+在应用 `Cargo.toml` 中引入与 **RUDA v0.4.0** 同步发布的 [`rust-ascend`](https://github.com/shuqi2077/rust-ascend)：
 
 ```toml
 [dependencies]
-ruda-compiler = { path = "../RUDA/ruda-compiler", default-features = false, features = ["ascend"] }
-ruda-core = { path = "../RUDA/ruda-core", default-features = false, features = ["compiler-std"] }
-ruda-driver-cann = { path = "../RUDA/ruda-driver/cann", features = ["common-ir"] }
+rust-ascend = { git = "https://github.com/shuqi2077/rust-ascend.git", tag = "v0.4.0" }
 ```
 
-使用下面的 `src/main.rs`：
-
-```rust
-use ruda_compiler::ascend::{
-    programs::{definition, MapProgram}, AscendCompiler, AscendOptions, AscendTarget,
-};
-use ruda_core::{compiler::Compiler, ir::UIntKind, launch::ExecutionMode};
-use ruda_driver_cann::{
-    tensor::{common_ir::CannProgram, CannSession}, CannDevice,
-};
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let artifact = std::env::args().nth(1).ok_or("pass the mul-7 artifact directory")?;
-    let compiled = AscendCompiler.compile(
-        definition(MapProgram::Mul),
-        &AscendOptions {
-            target: Some(AscendTarget::Ascend950DT),
-            elements: 7,
-            ..Default::default()
-        },
-        ExecutionMode::Checked,
-        UIntKind::U64.into(),
-    )?;
-    let acl = std::env::var("RUDA_CANN_LIBRARY")
-        .unwrap_or_else(|_| "libascendcl.so".into());
-    let opapi = std::env::var("RUDA_CANN_OPAPI")
-        .unwrap_or_else(|_| "libopapi.so".into());
-    // Standalone process: exclusive ACL ownership, trusted SDK and artifact.
-    let session = unsafe { CannSession::open_exclusive(CannDevice::new(0)?, acl, opapi)? };
-    let program = unsafe { CannProgram::load(&session, compiled, artifact)? };
-    let x = session.from_f32(&[7], &[1., 2., 3., 4., 5., 6., 7.])?;
-    let y = session.from_f32(&[7], &[2., 2., 2., 2., 2., 2., 2.])?;
-    let outputs = program.run(&[&x, &y])?;
-    assert_eq!(outputs[0].to_f32()?, vec![2., 4., 6., 8., 10., 12., 14.]);
-    Ok(())
-}
-```
-
-在昇腾机器上执行 `cargo run -- ../RUDA/ascend-mul-7`。CANN 动态库必须可被解析；可通过 `RUDA_CANN_LIBRARY` 和 `RUDA_CANN_OPAPI` 指定库路径。
-
-`open_exclusive` 初始化并持有 ACL 设备、上下文及流的生命周期，只适用于没有其他 ACL 所有者的独立进程，包括不能与 `torch_npu` 同时持有这套生命周期。调用者已有资源时，用 `CannSession::attach` 借用已经初始化的上下文和流，且其生命周期必须长于 session 及其张量。两个构造器均为 unsafe，因为资源所有权与动态库要求由调用方保证。
-
-## 行程序与绑定形状
-
-行模式用一个逻辑 32-lane plane 处理一行，设置 `elements = R * W`、`row_width = Some(W)`。宽度范围为 32..4096，且必须是 32 的倍数。行构造器接收有限正数的编译期 epsilon，RMSNorm 使用它进行归一化。
-
-三行、每行 96 个元素的构建命令：
+### 在 910B / 310P / 950DT 上单二进制运行 Qwen3 / Llama 量化推理（零 Python 环境依赖）
 
 ```bash
-python3 tools/ascend/build_common_ir.py --toolkit "$ASCEND_HOME_PATH" --op rms_norm --elements 288 --row-width 96 --epsilon 0.00001 --out ./ascend-rms-3x96
+ASCEND_HOME_PATH=/usr/local/Ascend/ascend-toolkit/latest \
+  cargo run --locked --release --example qwen3_ascend_generate -- \
+    --model /path/to/Qwen3-8B \
+    --quant int4 \
+    --tokens 1,151644,872,198,9707,151645,198,151644,77091,198 \
+    --max-new-tokens 64
 ```
 
-加载该构建物前，使用 `row_programs::definition(RowProgram::RmsNorm, 96, 1e-5)` 和一致的编译选项重建对应 IR。
+支持五种量化与精度模式：`--quant none`（原生 BF16）、`int8`（W8A16）、`int8-g128`、`int4`（单字节双权重 W4A16 打包，权重显存压缩 4×）以及 `w8a8`（动态激活量化 `aclnnQuantMatmulV4`）。`PagedKvPool` 支持物理块分页管理与 $O(1)$ 写时复制（Copy-on-Write）前缀共享（`fork_sequence`）。
 
-| 操作名 | 输入绑定顺序 | 输出绑定顺序 |
-| --- | --- | --- |
-| `row_sum`, `row_mean`, `row_max` | X[R,W] | Y[R] |
-| `softmax`, `log_softmax` | X[R,W] | Y[R,W] |
-| `rms_norm` | X[R,W], weight[W] | Y[R,W], rstd[R] |
-| `softmax_backward` | Y[R,W], dY[R,W] | dX[R,W] |
-| `log_softmax_backward` | logY[R,W], dY[R,W] | dX[R,W] |
-| `rms_norm_input_backward` | X[R,W], dY[R,W], weight[W], rstd[R] | dX[R,W] |
+### 原生自动微分与 `torch_npu` 零拷贝共生
 
-表中所有元素均为 FP32。反向输入使用保存的前向输出／统计量，不能随意换成原始输入。RMSNorm 输入反向只返回 dX，不计算仿射权重梯度。
+- **NPU 上的完整 RUDA 自动微分**：直接使用 `Tensor::<Autodiff<RudaAscend>, D>` 运行标准 RUDA 模块（`Embedding`、`Linear`、`LoRA`、`RMSNorm`、`LayerNorm`、`RoPE`）、硬件融合 `"BNSD"` `flash_attention`（自动调用 `aclnnFlashAttentionScore` 及反向 `Grad`，`F32` 与滑动窗口自动切换设备端在线 Softmax 流式分块）以及 `DataParallel<Autodiff<RudaAscend>, HcclCommunicator>`。
+- **`torch_npu` / PyTorch 零拷贝挂载**：在已初始化 `torch_npu` 的 Python 进程中使用 `AscendRuntime::attach_external(AttachOptions::current_context(0))`（或启用 `ruda-torch-ascend` 插件设置 `RUDA_TORCH_BACKEND=ascend`），即可直接复用当前 `torch.npu.current_stream()` 与 `tensor.data_ptr()`，无需二次初始化 ACL，也无主机内存拷贝。
 
-## 分配、复用与完成语义
+---
 
-- `CannProgram::run` 按各输出的编译绑定字节数分配，返回展平张量；RMSNorm 统计量只有 R 个元素，不是 R*W。
-- `run_into` 复用调用者提供的输出。所有张量必须属于同一 session，dtype 与字节数必须匹配绑定。
-- 只读输入可以互相别名，任何可写缓冲区都不能与其他绑定重叠；没有隐式广播或原地 Map 更新。
-- 每次非空调用在返回前完成启动和同步，不是异步提交队列。
-- 零元素调用在绑定检查后作为显式空操作处理。`ProgramStats` 提供启动、同步与空调用计数。
-- 启动／完成失败后，该程序拒绝继续调用；需按返回错误处理并同步／重建，不能继续复用该程序。
+## 3. 主仓底层 CCE 源码生成与 `CannProgram` 契约加载
 
-加载器将元数据与编译契约匹配，比较生成源码和目标文件的摘要，并检查所记录的编译器摘要格式；加载时不会重新计算已安装编译器的摘要。这些检查用于发现过期或损坏的构建物，不代表任意原生代码都可以安全加载。
+在 `RUDA` 主仓内部，`ruda-compiler`（`--features ascend`）提供了无需安装 CANN 即可在任意开发机生成昇腾 CCE 源码与契约的底层入口：
 
-## 目标与降级约束
+### 在无 NPU 主机上导出 CCE 源码与编译契约
 
-`AscendCompiler` 要求显式目标、`ExecutionMode::Checked` 和 64 位地址。Map tile 为 8..4096 个 FP32 元素，且是八的倍数；向量核数量配置范围为 1..32。分配规划必须落在配置的 UB 预算内，上限为 128 KiB。
+```bash
+cargo run --locked -p ruda-compiler --no-default-features --features ascend --example ascend_ir -- --op mul --elements 1024 --out ./ascend-mul-ir
+```
 
-公共 IR 实现接受所支持的 FP32 Map 与行模式，不接受任意 CUDA 内核。这条路径不提供通用步长布局、FP16／BF16 行降级、任意控制流或 RMSNorm 权重反向。原生 BF16 GEMM 属于单独的矩阵路径，见 [ruBLAS](libraries/rublas.md)。
+输出目录包含 `kernel.asc`（生成的 CCE 源码）、`kernel.contract`（目标芯片、入口符号、绑定字节数与启动维度）及 `kernel.common-ir.txt`。
 
-## API 入口
+### 使用 CANN Bisheng 构建可加载 `.ruda` 原生算子包
 
-- [编译器与选项](../../ruda-compiler/src/ascend/mod.rs)、[Map 定义](../../ruda-compiler/src/ascend/programs.rs)、[行定义](../../ruda-compiler/src/ascend/row_programs.rs)。
-- [构建器](../../tools/ascend/build_common_ir.py)和[编译器 CLI](../../ruda-compiler/examples/ascend_ir.rs)。
-- [CannProgram](../../ruda-driver/cann/src/tensor/common_ir/mod.rs)、[session 生命周期](../../ruda-driver/cann/src/tensor/owner.rs)、[借用 session](../../ruda-driver/cann/src/tensor/mod.rs)。
-- [原生矩阵接口](../../ruda-driver/cann/src/tensor/deepgemm/mod.rs)与 [ruBLAS 集成](../../ruBLAS/src/cann.rs)。
+在安装了 CANN 工具链的 Linux 编译机上执行：
+
+```bash
+# 连续 FP32 Map 算子（支持 copy, add, mul, silu, silu_mul 及对应 backward）
+python3 tools/ascend/build_common_ir.py --toolkit "$ASCEND_HOME_PATH" --op mul --elements 1024 --out ./ascend-mul-1024
+
+# 32-Lane 行归约与归一化算子（支持 row_sum, row_mean, row_max, softmax, log_softmax, rms_norm 及对应 backward）
+python3 tools/ascend/build_common_ir.py --toolkit "$ASCEND_HOME_PATH" --op rms_norm --elements 12288 --row-width 4096 --epsilon 0.00001 --out ./ascend-rms
+```
+
+若仅需在本地检视生成的 CCE C++ 源码而跳过 `bisheng` / `ld.lld` 链接，可附加 `--emit-only`。
+
+### 会话生命周期与安全校验
+
+- **独立进程独占模式**：`CannSession::open_exclusive`（或针对 CANN 9 拆分库 `libnnopbase.so`、`libopapi_math.so`、`libopapi_nn.so` 的 `open_exclusive_libraries`）负责初始化并持有 ACL 上下文与流。
+- **外部上下文借用模式**：`CannSession::attach` / `attach_libraries` 借用调用方（如 `torch_npu`）已初始化的上下文与流。
+- **加载期契约校验**：`CannProgram::load` 在上板执行前严格核对生成源码摘要、目标文件摘要、绑定字节长度与 128 KiB UB 片上内存预算（要求 `ExecutionMode::Checked` 与 64 位地址）。
+
+---
+
+## 4. 源码与 API 索引
+
+- **全栈昇腾运行时、大模型推理与 HCCL**：[`shuqi2077/rust-ascend`](https://github.com/shuqi2077/rust-ascend) 与 [`ruda-torch/plugins/ascend`](../../ruda-torch/plugins/ascend)。
+- **主仓编译器降级实现**：[`ruda-compiler/src/ascend/mod.rs`](../../ruda-compiler/src/ascend/mod.rs)、[Map 算子定义](../../ruda-compiler/src/ascend/programs.rs) 与 [32-Lane 行算子定义](../../ruda-compiler/src/ascend/row_programs.rs)。
+- **构建脚本与 CLI**：[`tools/ascend/build_common_ir.py`](../../tools/ascend/build_common_ir.py) 与 [`ruda-compiler/examples/ascend_ir.rs`](../../ruda-compiler/examples/ascend_ir.rs)。
+- **原生 BF16 Cube 矩阵内核**：[`ruda-ascend-kernels`](../../ruda-ascend-kernels) 与 [`ruBLAS/src/cann.rs`](../../ruBLAS/src/cann.rs)。

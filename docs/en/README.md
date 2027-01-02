@@ -10,13 +10,13 @@ These guides describe the `v0.4.0` release line. Rust crates keep independent ve
 
 | Your task | Reading path |
 | --- | --- |
-| Run your first GPU kernel | [Installation and quickstart](getting-started.md) → [Programming guide](programming-guide.md) |
-| Use PyTorch on `ruda:0` | [Native PyTorch quickstart](native-pytorch-quickstart.md) → [Native API](native-pytorch-api.md) |
-| Install v0.4.0 wheels or use packed quantization | [Release installation](../../ruda-torch/README.md#release-wheels) → [GPTQ/GGUF and quantized KV](native-pytorch-api.md#packed-quantization-and-checkpoint-import) |
-| Use matrix, sparse, or neural network operations | [Compute libraries](libraries/README.md) → [Tensors and frameworks](tensor-framework.md) |
-| Train models, accumulate gradients, and save state | [Training and saving state](training.md) |
-| Fine-tune a local model with LoRA or NF4 | [Fine-tuning and recovery](finetuning.md) |
-| Load local models, generate text, or process images | [Model loading and inference](model-inference.md) |
+| Run PyTorch & unmodified `.cuda()` models on `ruda:0..N` (zero `nvcc`) | [Native PyTorch quickstart](native-pytorch-quickstart.md) → [Native API](native-pytorch-api.md) |
+| Write zero-`nvcc` Direct-PTX or multi-vendor GPU kernels in Rust | [Installation and quickstart](getting-started.md) → [Programming guide](programming-guide.md) |
+| Deploy on Huawei Ascend NPUs (`910B` / `310P` / `950DT`) | [Ascend compiler & CANN guide](ascend-guide.md) → [`rust-ascend`](https://github.com/shuqi2077/rust-ascend) |
+| Install v0.4.0 wheels or use INT2–INT8 / FP4 / FP8 quantization | [Release installation](../../ruda-torch/README.md#release-wheels) → [GPTQ/GGUF and quantized KV](native-pytorch-api.md#packed-quantization-and-checkpoint-import) |
+| Use matrix, MoE, collective, or differentiable solver libraries | [Compute libraries](libraries/README.md) → [Tensors and frameworks](tensor-framework.md) |
+| Train models, scale across multi-GPU / RDMA, and save state | [Training and saving state](training.md) → [Parallel training](parallel-and-data.md) |
+| Fine-tune or serve local LLMs (`Qwen3.5` / `Qwen4` / `Llama`) | [Fine-tuning and recovery](finetuning.md) → [Model loading and inference](model-inference.md) |
 
 ## Getting started
 

@@ -154,6 +154,9 @@ class Site:
     def doc(self, lang, key):
         return self.url(f"{lang}/docs/{key}/")
 
+    def doc_or_en(self, lang, key):
+        return self.doc(lang if (lang, key) in self.pages else "en", key)
+
     def alternates(self, mode, key=None):
         if mode == "home":
             items = [(words["html"], ORIGIN + self.home_canonical_route(code)) for code, words in COPY.items()]
@@ -284,7 +287,7 @@ class Site:
                             "PyTorch PrivateUse1",
                         ],
                         "operatingSystem": ["Linux", "Windows", "macOS"],
-                        "keywords": "Rust GPU, Direct PTX compiler, zero-nvcc CUDA, Rust tensor framework, PyTorch custom backend, FlashInfer Rust, ruBLAS, ruDNN, ruSOLVER, ruLLM, Ascend NPU Rust",
+                        "keywords": "Rust GPU, Direct PTX compiler, zero-nvcc CUDA, PyTorch custom backend, PrivateUse1, DLPack zero-copy, FlashInfer Rust, Grouped FP8 MoE, ruBLAS, ruDNN, ruSOLVER, ruINTEGRATE, ruCCL, ruLLM, Huawei Ascend CANN Rust",
                     },
                 ],
             }
@@ -408,28 +411,74 @@ class Site:
                     if key.startswith("libraries/") and key != "libraries/index":
                         title = title.split(" — ")[0]
                     links.append(f'<a href="{page["route"]}" {"aria-current=\"page\"" if key == current else ""}>{esc(title)}</a>')
-            if label == "guides":
-                links.append(f'<a href="{self.doc("en", "native-pytorch")}" {"aria-current=\"page\"" if current == "native-pytorch" else ""}>PyTorch <span class="subtle">EN</span></a>')
+            if label == "guides" and (lang, "native-pytorch") not in self.pages:
+                links.append(f'<a href="{self.doc("en", "native-pytorch")}" {"aria-current=\"page\"" if current == "native-pytorch" else ""}>ruda-torch <span class="subtle">EN</span></a>')
             blocks.append(f'<div class="nav-group"><h2>{t[label]}</h2>{"".join(links)}</div>')
         return '<aside class="sidebar" id="sidebar"><nav aria-label="' + t["docs"] + '">' + "".join(blocks) + '</nav></aside>'
 
     def homepage(self, lang):
         t = COPY[lang]
-        stack = [("04", "layerModel", "ruLLM / ruda-nn / ruda-optim"), ("03", "layerTensor", "ruda-tensor / ruda-autodiff / ruda-torch"),
-                 ("02", "layerMath", "ruBLAS / ruDNN / ruFFT / ruTENSOR"), ("01", "layerCore", "ruda-kernel / ruda-compiler / runtime")]
+        colab_url = f"{REPO}/blob/main/examples/notebooks/ruda_colab_quickstart.ipynb"
+        colab_open = "https://colab.research.google.com/github/shuqi2077/RUDA/blob/main/examples/notebooks/ruda_colab_quickstart.ipynb"
+        stack = [
+            ("04", "layerModel", "ruda-torch (ruda:0..N) · ruLLM · ruda-nn · ruda-train"),
+            ("03", "layerTensor", "ruda-tensor · ruda-autodiff · StaticGraph · DLPack"),
+            ("02", "layerMath", "ruBLAS · ruDNN · ruCCL · ruSOLVER · ruINTEGRATE · ruFFT"),
+            ("01", "layerCore", "Direct-PTX (SM80-SM100) · Ascend CCE · HIP · Metal · WGPU"),
+        ]
         stack_html = "".join(f'<div class="stack-layer"><span>{n}</span><div><strong>{t[label]}</strong><code>{code}</code></div><span class="stack-arrow" aria-hidden="true">↗</span></div>' for n, label, code in stack)
-        paths = [("01", "kernel", "kernelDesc", self.doc(lang, "programming-guide")), ("02", "torch", "torchDesc", self.doc("en", "native-pytorch")), ("03", "model", "modelDesc", self.doc(lang, "model-inference"))]
+        why_items = [
+            ("01", "why1Title", "why1Desc", self.doc_or_en(lang, "native-pytorch-quickstart")),
+            ("02", "why2Title", "why2Desc", self.doc_or_en(lang, "ptx")),
+            ("03", "why3Title", "why3Desc", self.doc_or_en(lang, "ascend-guide")),
+            ("04", "why4Title", "why4Desc", self.doc_or_en(lang, "libraries/rudnn")),
+        ]
+        why_html = "".join(
+            f'<a class="why-card" href="{route}"><span class="card-index">{n} /</span><h3>{esc(t[title])} <span aria-hidden="true">↗</span></h3><p>{esc(t[desc])}</p></a>'
+            for n, title, desc, route in why_items
+        )
+        paths = [
+            ("01", "torch", "torchDesc", self.doc_or_en(lang, "native-pytorch-quickstart")),
+            ("02", "kernel", "kernelDesc", self.doc_or_en(lang, "programming-guide")),
+            ("03", "model", "modelDesc", self.doc_or_en(lang, "model-inference")),
+        ]
         cards = "".join(f'<a class="path-card" href="{route}"><span class="card-index">{n} /</span><h3>{t[title]} <span aria-hidden="true">↗</span></h3><p>{t[desc]}</p></a>' for n, title, desc, route in paths)
-        libs = [("ruBLAS", "blas"), ("ruDNN", "dnn"), ("ruTENSOR", "tensor"), ("ruFFT", "fft"), ("ruSPARSE", "sparse"), ("ruCCL", "ccl")]
-        library_html = "".join(f'<a href="{self.doc(lang, "libraries/" + name.lower())}"><strong>{name}</strong><span>{t[desc]}</span><b aria-hidden="true">↗</b></a>' for name, desc in libs)
+        libs = [
+            ("ruBLAS", "blas", "libraries/rublas"),
+            ("ruDNN", "dnn", "libraries/rudnn"),
+            ("ruLLM", "llm", "model-inference"),
+            ("ruCCL", "ccl", "libraries/ruccl"),
+            ("ruSOLVER", "solver", "libraries/rusolver"),
+            ("ruINTEGRATE", "integrate", "libraries/ruintegrate"),
+            ("ruFFT", "fft", "libraries/rufft"),
+            ("ruTENSOR", "tensor", "libraries/rutensor"),
+            ("ruSPARSE", "sparse", "libraries/rusparse"),
+        ]
+        library_html = "".join(f'<a href="{self.doc_or_en(lang, key)}"><strong>{name}</strong><span>{t[desc]}</span><b aria-hidden="true">↗</b></a>' for name, desc, key in libs)
+        hero_torch_code = (
+            "import torch, ruda_torch\n"
+            "ruda_torch.transfer_to_ruda()  # redirect .cuda() with zero nvcc\n"
+            "y = torch.mm(torch.randn(1024, 1024).cuda(), torch.randn(1024, 1024).cuda())"
+        )
+        hero_rust_code = (
+            "cargo add ruda --features cuda,direct-ptx\n"
+            "# Run with RUDA_CUDA_COMPILER=ptx RUDA_PTX_VERSION=8.0 (no nvcc needed)"
+        )
+        quick_code = (
+            "# Direct-PTX execution (needs only an NVIDIA driver — no nvcc / CUDA Toolkit)\n"
+            "export RUDA_CUDA_COMPILER=ptx RUDA_PTX_VERSION=8.0\n"
+            "export RUDA_TORCH_BACKEND=auto   # cuda | rocm | metal | wgpu | cpu | ascend\n\n"
+            "# Zero-copy DLPack interop & Hugging Face MoE / GQA fusion\n"
+            "python -c \"import torch, ruda_torch; x = torch.randn(4, 4, device='ruda:0'); assert torch.from_dlpack(x).data_ptr() == x.data_ptr()\""
+        )
         body = f'''<main id="main" class="home-main">
-<section class="hero"><div class="hero-copy"><p class="eyebrow"><span class="status-dot"></span>{t['eyebrow']}</p><h1>{t['hero']}</h1><p class="hero-lead">{t['lead']}</p><div class="terminal hero-install"><pre><code>cargo add ruda --features cuda,direct-ptx</code></pre></div><div class="actions"><a class="button primary" href="{self.doc(lang, 'getting-started')}">{t['start']} <span>↗</span></a><a class="text-link" href="{REPO}">{t['github']} →</a></div><div class="hero-tags"><span>Rust 2024</span><span>Direct PTX</span><span>Native PyTorch</span></div></div>
-<div class="stack-art"><div class="art-heading"><span>RUDA / COMPUTE STACK</span><span class="cross">+</span></div><div class="stack-layers">{stack_html}</div><div class="art-bottom"><span>GPU KERNEL → TENSOR → MODEL</span><span aria-hidden="true">[ R ]</span></div></div></section>
-<section class="entry-section"><div class="section-heading"><p class="eyebrow">01 / BUILD</p><h2>{t['choose']}</h2><p>{t['chooseLead']}</p></div><div class="path-grid">{cards}</div></section>
-<section class="compute-section"><div class="section-heading"><p class="eyebrow">02 / COMPUTE</p><h2>{t['compute']}</h2><p>{t['stackLead']}</p></div><div class="library-grid">{library_html}</div><a class="text-link" href="{self.doc(lang, 'libraries/index')}">{t['allDocs']} →</a></section>
-<section class="quick-section"><div><p class="eyebrow">03 / GET STARTED</p><h2>{t['quick']}</h2><p>{t['quickDesc']}</p><a class="text-link" href="{self.doc(lang, 'getting-started')}">{t['start']} →</a></div><div class="terminal"><div class="terminal-bar"><span class="terminal-dots">● ● ●</span><span>TERMINAL</span></div><pre><code>git clone https://github.com/shuqi2077/RUDA.git
-cd RUDA</code></pre><p>{t['installNote']}</p></div></section>
-<section class="closing"><h2>{t['stackTitle']}</h2><a class="button primary" href="{self.doc(lang, 'index')}">{t['allDocs']} ↗</a></section></main>'''
+<section class="hero"><div class="hero-copy"><p class="eyebrow"><span class="status-dot"></span>{t['eyebrow']}</p><h1>{t['hero']}</h1><p class="hero-lead">{t['lead']}</p><div class="terminal hero-install" data-tab-group><div class="terminal-tabs" role="tablist"><button type="button" class="tab-btn is-active" role="tab" aria-selected="true" data-tab-target="torch">{esc(t['tabTorch'])}</button><button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab-target="rust">{esc(t['tabRust'])}</button></div><pre data-tab-panel="torch"><code>{esc(hero_torch_code)}</code></pre><pre data-tab-panel="rust" hidden><code>{esc(hero_rust_code)}</code></pre></div><div class="actions"><a class="button primary" href="{self.doc_or_en(lang, 'getting-started')}">{t['start']} <span>↗</span></a><a class="button" href="{colab_open}">{esc(t['colab'])} <span>↗</span></a><a class="text-link" href="{REPO}">{t['github']} →</a></div><div class="hero-tags"><span>Rust 2024</span><span>Zero-nvcc PTX (SM80–SM100)</span><span>PyTorch ruda:0 + DLPack</span><span>Ascend · ROCm · Metal · WGPU</span></div></div>
+<div class="stack-art"><div class="art-heading"><span>RUDA v0.4.0 / COMPUTE STACK</span><span class="cross">+</span></div><div class="stack-layers">{stack_html}</div><div class="art-bottom"><span>DIRECT PTX &amp; CCE → LIBRARIES → PYTORCH &amp; LLM</span><span aria-hidden="true">[ R ]</span></div></div></section>
+<section class="why-section"><div class="section-heading"><p class="eyebrow">{esc(t['whyEyebrow'])}</p><h2>{esc(t['whyTitle'])}</h2><p>{esc(t['whyLead'])}</p></div><div class="why-grid">{why_html}</div></section>
+<section class="entry-section"><div class="section-heading"><p class="eyebrow">02 / WORKFLOWS</p><h2>{t['choose']}</h2><p>{t['chooseLead']}</p></div><div class="path-grid">{cards}</div></section>
+<section class="compute-section"><div class="section-heading"><p class="eyebrow">03 / COMPUTE</p><h2>{t['compute']}</h2><p>{t['stackLead']}</p></div><div class="library-grid">{library_html}</div><a class="text-link" href="{self.doc_or_en(lang, 'libraries/index')}">{t['allDocs']} →</a></section>
+<section class="quick-section"><div><p class="eyebrow">04 / GET STARTED</p><h2>{t['quick']}</h2><p>{t['quickDesc']}</p><div class="actions"><a class="text-link" href="{self.doc_or_en(lang, 'native-pytorch-quickstart')}">{esc(t['tabTorch'])} →</a><a class="text-link" href="{colab_url}">Notebook →</a></div></div><div class="terminal"><div class="terminal-bar"><span class="terminal-dots">● ● ●</span><span>TERMINAL</span></div><pre><code>{esc(quick_code)}</code></pre><p>{t['installNote']}</p></div></section>
+<section class="closing"><h2>{t['stackTitle']}</h2><a class="button primary" href="{self.doc_or_en(lang, 'index')}">{t['allDocs']} ↗</a></section></main>'''
         return self.shell(lang, t["seoTitle"], body, self.home_canonical_route(lang), mode="home", description=t["seoDescription"], lastmod=self.home_lastmod)
 
     def build_sitemap(self):
@@ -459,18 +508,19 @@ cd RUDA</code></pre><p>{t['installNote']}</p></div></section>
         lines = [
             "# RUDA",
             "",
-            "> RUDA is a full-stack Rust GPU computing ecosystem: write GPU kernels in pure Rust with a zero-nvcc Direct Rust-to-PTX compiler (SM80/SM90/SM100), target AMD HIP, Apple Metal, WebGPU/SPIR-V, Host CPU, and Huawei Ascend CANN/CCE, use domain compute libraries (ruBLAS, ruDNN, ruFFT, ruSPARSE, ruTENSOR, ruSOLVER, ruINTEGRATE, ruCCL, ruLLM), or run unmodified PyTorch workloads on the native `ruda:0` PrivateUse1 backend (`ruda_torch`).",
+            "> RUDA is a full-stack Rust GPU computing ecosystem and drop-in multi-backend PyTorch runtime (`ruda:0..N` via `PrivateUse1`): lower Rust GPU kernels straight to NVIDIA PTX 8.0+ without `nvcc` or `NVRTC` (including Hopper SM90 `wgmma` + TMA and Blackwell SM100 `tcgen05`), target Huawei Ascend CANN/CCE (`910B` / `310P` / `950DT`), AMD HIP/ROCm, Apple Metal, WebGPU/SPIR-V, and Host CPU, redirect unmodified `.cuda()` & `@triton.jit` PyTorch scripts via `ruda_torch.transfer_to_ruda()` with bidirectional zero-copy DLPack, and run production domain libraries (`ruBLAS`, `ruDNN`, `ruLLM`, `ruCCL` with IPC/NVLink P2P & `ibverbs` RDMA, `ruSOLVER`, `ruINTEGRATE`, `ruFFT`, `ruSPARSE`, `ruTENSOR`).",
             "",
-            "- Rust crates quickstart: `cargo add ruda --features cuda,direct-ptx` (no `nvcc` or CUDA Toolkit required when `RUDA_CUDA_COMPILER=ptx`).",
-            "- Python / PyTorch quickstart: prebuilt `ruda_torch` v0.4.0 wheels for Linux x86_64 and Windows x86_64 (CPython 3.13) plus Google Colab notebook.",
+            "- Python / PyTorch quickstart (`ruda-torch` v0.4.0): prebuilt Linux/Windows wheels, CPython `cp310–cp313` wheel build matrix, Google Colab notebook, 1-line `ruda_torch.transfer_to_ruda()`, `ruda_torch.optimize_transformers_inference(model)` MoE/GQA fusion, and `RUDA_TORCH_BACKEND=auto|cuda|rocm|metal|wgpu|cpu|ascend`.",
+            "- Rust crates quickstart: `cargo add ruda --features cuda,direct-ptx` (needs only an NVIDIA driver when `RUDA_CUDA_COMPILER=ptx` — no `nvcc` or CUDA Toolkit required).",
+            "- Huawei Ascend NPU stack (`rust-ascend` v0.4.0 + `ruda-torch-ascend`): auto-detects `910B1..B4`, `310P3`, and `950DT`, compiles shared RUDA Kernel IR to CCE/SIMT, runs fused FlashAttention, Paged KV + INT4/INT8/W8A8 Qwen3/Llama inference, native HCCL collectives, and zero-copy `torch_npu` / DLPack interop.",
             "- Multilingual documentation: English (`/RUDA/en/docs/index/`), 简体中文 (`/RUDA/zh/docs/index/`), 日本語 (`/RUDA/ja/docs/index/`), Deutsch (`/RUDA/de/docs/index/`), Русский (`/RUDA/ru/docs/index/`).",
             "",
             "## Core Links",
             "",
             f"- [RUDA Homepage]({ORIGIN}{self.url()}): {COPY['en']['seoDescription']}",
             f"- [GitHub Repository]({REPO}): Source workspace, benchmarks, examples, and issue tracker.",
-            f"- [RUDA v0.4.0 Releases & Prebuilt Wheels]({REPO}/releases/tag/v0.4.0): Precompiled Linux and Windows CPython 3.13 `ruda_torch` wheels and release notes.",
-            f"- [rust-ascend Companion Repository](https://github.com/shuqi2077/rust-ascend): Native Rust Ascend CANN runtime, RUDA shared Kernel-IR to CCE/SIMT compiler, and HCCL distributed backend.",
+            f"- [RUDA v0.4.0 Releases & Prebuilt Wheels]({REPO}/releases/tag/v0.4.0): Precompiled Linux and Windows `ruda_torch` v0.4.0 wheels, `cp310–cp313` package support, and release notes.",
+            f"- [rust-ascend Companion Repository](https://github.com/shuqi2077/rust-ascend): Native Rust Ascend CANN runtime (`910B` / `310P` / `950DT`), RUDA shared Kernel-IR to CCE/SIMT compiler, quantized LLM inference, and HCCL distributed backend.",
         ]
         sections = [
             ("Guides & Tutorials", ["index"] + GUIDES[1:]),

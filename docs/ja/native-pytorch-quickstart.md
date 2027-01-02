@@ -2,7 +2,7 @@
 
 [ドキュメント](README.md) · [API](native-pytorch-api.md) · [English](../en/native-pytorch-quickstart.md)
 
-`ruda-torch` は単一の NVIDIA GPU 上で PyTorch 演算を実行します。RUDA tensor の作成前に `ruda_torch` をインポートしてください。`ruda:0` と `torch.cuda` は別のバックエンドで、両者の tensor は交換できません。
+`ruda-torch` は PyTorch の `PrivateUse1` バックエンドとして `ruda:0`（およびマルチ GPU `ruda:0..N`）を登録し、NVIDIA Direct-PTX（`nvcc` 不要）、AMD ROCm、Apple Metal、WebGPU、CPU、Huawei Ascend CANN に対応します。双方向ゼロコピー **DLPack**（`torch.from_dlpack` / `ruda_torch.from_dlpack`）と、既存の `.cuda()` スクリプトを 1 行で切り替える `ruda_torch.transfer_to_ruda()` も利用できます。
 
 ## 1. ビルドとインストール
 
@@ -31,7 +31,7 @@ export RUDA_PTX_VERSION=8.0
 
 GPU とドライバが対応する [PTX バージョン](ptx.md)を選択します。`RUDA_CUDA_COMPILER=nvrtc` は CUDA C++/NVRTC 経路を選択します。ローダーはパッケージ内のライブラリ、次にリポジトリの debug ライブラリを探します。release ビルドなど別の場所では、インポート前に `RUDA_TORCH_LIBRARY` を設定してください。Rust と C++ の両コンポーネントに ABI 10 が必要です。
 
-[v0.1.96 wheel](../../ruda-torch/README.md#release-wheels) を使えば Rust/C++ のローカルビルドは不要です。CPython 3.13、Linux x86_64 は PyTorch `2.10.0+cu126`（Ubuntu 24.04 でビルド）、Windows x86_64 は `2.13.0+cu130` が必要です。ネイティブライブラリを同梱するため、独自の `RUDA_TORCH_LIBRARY` 指定は不要です。別配布の Linux/Colab バンドルは従来の[インストール手順](../../ruda-torch/README.md#linuxcolab-precompiled-bundle)に従います。
+[v0.4.0 wheel](../../ruda-torch/README.md#release-wheels)（または Google Colab ノートブック）を使えば Rust/C++ のローカルビルドは不要です（ソースビルドは CPython `3.10–3.13` に対応）。リリース配布のプリビルド wheel は CPython 3.13、Linux x86_64 は PyTorch `2.10.0+cu126`（Ubuntu 24.04 でビルド）、Windows x86_64 は `2.13.0+cu130` に対応し、ネイティブライブラリを同梱するため独自の `RUDA_TORCH_LIBRARY` 指定は不要です。別配布の Linux/Colab バンドルは[インストール手順](../../ruda-torch/README.md#linuxcolab-precompiled-bundle)に従います。
 
 ## 2. データ転送と結果の読み出し
 

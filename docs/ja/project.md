@@ -15,7 +15,7 @@ Ruda は CUDA C++ のコンパイル経路を維持しつつ、PTX、HIP、独�
 
 ## クイックスタート
 
-Git、Rust/Cargo、リンカーツールチェーン、NVIDIA GPU とドライバ、CUDA Toolkit が必要です。インストールの詳細は[環境構築](getting-started.md)を参照してください。
+Direct-PTX 経路では Git、Rust/Cargo、リンカーツールチェーン、および NVIDIA GPU とドライバのみが必要です（**CUDA Toolkit や `nvcc` は不要**）。インストールの詳細は[環境構築](getting-started.md)を参照してください。
 
 ### 公開済みクレートの利用
 
@@ -71,7 +71,7 @@ cargo run --release --locked -p ruda-llm --features nvidia-ptx --example qwen35_
 
 ### ネイティブ PyTorch バックエンドの利用
 
-`ruda-torch` は単一の NVIDIA GPU 上に PyTorch デバイス `ruda:0` を登録します。PyTorch、setuptools、C++20 コンパイラを用意し、上記の PTX 環境設定を使ってリポジトリのルートで次を実行してください。Windows では x64 MSVC 開発者シェルを使用します。
+`ruda-torch` は PyTorch デバイス `ruda:0`（およびマルチ GPU `ruda:0..N`）を登録し、NVIDIA Direct-PTX、AMD ROCm、Apple Metal、WebGPU、CPU、Huawei Ascend CANN、双方向ゼロコピー **DLPack**、および `ruda_torch.transfer_to_ruda()` による `.cuda()` 自動リダイレクトを提供します。ソースからビルドする場合は PyTorch、setuptools、C++20 コンパイラを用意し、リポジトリのルートで次を実行してください（CPython `3.10–3.13` 対応）。Windows では x64 MSVC 開発者シェルを使用します。
 
 ```sh
 cargo build --locked -p ruda-torch-native
@@ -97,13 +97,13 @@ print((x + x).cpu())
 | 層 | コンポーネント |
 | --- | --- |
 | 共通契約 | `ruda-core` |
-| コンパイルとカーネル | `ruda-compiler`、`ruda-kernel`、マクロコンポーネント |
-| ランタイムとドライババックエンド | `ruda`、`ruda-driver-cuda/cpu/wgpu/hip` |
-| 分野別ライブラリ | ruBLAS、ruDNN、ruPRIM、ruFFT、ruRAND、ruSPARSE |
-| 集合通信 | ruCCL、`ruda-communication` |
+| コンパイルとカーネル | `ruda-compiler`（Direct-PTX、NVRTC、SPIR-V、MLIR、Ascend CCE）、`ruda-kernel`、`ruda-triton` |
+| ランタイムとドライババックエンド | `ruda`、`ruda-driver-cuda/hip/metal/wgpu/cpu/cann` |
+| 分野別・科学計算ライブラリ | ruBLAS、ruDNN、ruPRIM、ruFFT、ruRAND、ruSPARSE、ruTENSOR、ruSOLVER、ruINTEGRATE |
+| 集合通信 | ruCCL（IPC/NVLink P2P、ibverbs RDMA、HCCL）、`ruda-communication` |
 | テンソルとフレームワーク | `ruda-tensor*`、`ruda-autodiff`、`ruda-fusion` |
-| PyTorch 統合 | `ruda-torch-native`（Rust）、`ruda_torch`（Python） |
-| モデルとデータ | `ruda-model`、`ruda-nn`、`ruda-optim`、`ruda-store`、`ruda-dataset` |
+| PyTorch 統合 | `ruda-torch-native`、`ruda-torch-ascend`、`ruda_torch`（Python `cp310–cp313`、`ruda:0..N`） |
+| モデルとデータ | `ruLLM`、`ruda-train`、`ruda-model`、`ruda-nn`、`ruda-optim`、`ruda-onnx`、`ruda-store`、`ruda-dataset` |
 
 ## ネイティブ GPU 推論
 

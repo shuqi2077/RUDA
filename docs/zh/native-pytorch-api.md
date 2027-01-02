@@ -6,7 +6,7 @@
 
 ## 数学后端选择
 
-以下选择接口属于当前 `main` 的源码构建，旧的 `v0.1.96` wheel 不包含它们。默认使用原生 RUDA 数学实现；导入前可设置 `RUDA_TORCH_MATH_BACKEND=ruda` 或 `nvidia` 选择初始值。
+以下选择接口包含于 `ruda-torch` `v0.4.0+` 及当前 `main` 构建。默认使用原生 RUDA 数学实现；导入前可设置 `RUDA_TORCH_MATH_BACKEND=ruda` 或 `nvidia` 选择初始值。
 
 | 公开调用 | 契约 |
 | --- | --- |

@@ -15,7 +15,7 @@ Ruda entwickelt Rust-Kompilierungs- und Ausführungspfade für PTX, HIP und eige
 
 ## Schnellstart
 
-Erforderlich sind Git, Rust/Cargo, eine Linker-Toolchain, eine NVIDIA-GPU samt Treiber und das CUDA Toolkit. Installationsdetails stehen unter [Umgebung einrichten](getting-started.md).
+Für den Direct-PTX-Pfad sind lediglich Git, Rust/Cargo, eine Linker-Toolchain sowie eine NVIDIA-GPU samt Treiber erforderlich (**kein CUDA Toolkit und kein `nvcc` nötig**). Installationsdetails stehen unter [Umgebung einrichten](getting-started.md).
 
 ### Eine veröffentlichte Crate verwenden
 
@@ -71,7 +71,7 @@ Das Beispiel gibt den erzeugten Text und die Token-IDs aus. Um stattdessen den C
 
 ### Das native PyTorch-Backend verwenden
 
-`ruda-torch` registriert das PyTorch-Gerät `ruda:0` auf einer einzelnen NVIDIA-GPU. Installieren Sie PyTorch und setuptools und stellen Sie einen C++20-Compiler bereit. Führen Sie dann mit den obigen PTX-Umgebungseinstellungen im Stammverzeichnis des Repositorys Folgendes aus. Verwenden Sie unter Windows eine x64-MSVC-Entwicklershell.
+`ruda-torch` registriert das Multi-Backend-PyTorch-Gerät `ruda:0` (sowie Multi-GPU `ruda:0..N`) für NVIDIA Direct-PTX, AMD ROCm, Apple Metal, WebGPU, CPU und Huawei Ascend CANN — inklusive bidirektionalem Zero-Copy-**DLPack** und `ruda_torch.transfer_to_ruda()` für bestehende `.cuda()`-Skripte. Für einen Quellcode-Build (CPython `3.10–3.13`) installieren Sie PyTorch und setuptools, stellen einen C++20-Compiler bereit und führen im Stammverzeichnis Folgendes aus (unter Windows in einer x64-MSVC-Entwicklershell):
 
 ```sh
 cargo build --locked -p ruda-torch-native
@@ -97,13 +97,13 @@ Ein Repository, mehrere Crates mit klar abgegrenzten Zuständigkeiten. Von Fachb
 | Schicht | Komponenten |
 | --- | --- |
 | Gemeinsame Schnittstellenverträge | `ruda-core` |
-| Kompilierung und Kernels | `ruda-compiler`, `ruda-kernel`, Makrokomponenten |
-| Laufzeit und Treiber-Backends | `ruda`, `ruda-driver-cuda/cpu/wgpu/hip` |
-| Fachbibliotheken | ruBLAS, ruDNN, ruPRIM, ruFFT, ruRAND, ruSPARSE |
-| Kollektive Kommunikation | ruCCL, `ruda-communication` |
+| Kompilierung und Kernels | `ruda-compiler` (Direct-PTX, NVRTC, SPIR-V, MLIR, Ascend CCE), `ruda-kernel`, `ruda-triton` |
+| Laufzeit und Treiber-Backends | `ruda`, `ruda-driver-cuda/hip/metal/wgpu/cpu/cann` |
+| Fach- & Wissenschaftsbibliotheken | ruBLAS, ruDNN, ruPRIM, ruFFT, ruRAND, ruSPARSE, ruTENSOR, ruSOLVER, ruINTEGRATE |
+| Kollektive Kommunikation | ruCCL (IPC/NVLink P2P, ibverbs RDMA, HCCL), `ruda-communication` |
 | Tensoren und Frameworks | `ruda-tensor*`, `ruda-autodiff`, `ruda-fusion` |
-| PyTorch-Integration | `ruda-torch-native` (Rust), `ruda_torch` (Python) |
-| Modelle und Daten | `ruda-model`, `ruda-nn`, `ruda-optim`, `ruda-store`, `ruda-dataset` |
+| PyTorch-Integration | `ruda-torch-native`, `ruda-torch-ascend`, `ruda_torch` (Python `cp310–cp313`, `ruda:0..N`) |
+| Modelle und Daten | `ruLLM`, `ruda-train`, `ruda-model`, `ruda-nn`, `ruda-optim`, `ruda-onnx`, `ruda-store`, `ruda-dataset` |
 
 ## Native GPU-Inferenz
 

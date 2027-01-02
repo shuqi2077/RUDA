@@ -15,7 +15,7 @@ Ruda разрабатывает пути компиляции и выполне�
 
 ## Быстрый старт
 
-Необходимы Git, Rust/Cargo, набор инструментов с компоновщиком, GPU NVIDIA с драйвером и CUDA Toolkit. Подробности установки см. в разделе [настройки окружения](getting-started.md).
+Для пути Direct-PTX необходимы только Git, Rust/Cargo, компоновщик и GPU NVIDIA с драйвером (**CUDA Toolkit и `nvcc` не требуются**). Подробности установки см. в разделе [настройки окружения](getting-started.md).
 
 ### Использование опубликованного крейта
 
@@ -71,7 +71,7 @@ cargo run --release --locked -p ruda-llm --features nvidia-ptx --example qwen35_
 
 ### Использование нативного бэкенда PyTorch
 
-`ruda-torch` регистрирует устройство PyTorch `ruda:0` на одном GPU NVIDIA. Установите PyTorch и setuptools, подготовьте компилятор C++20 и выполните следующие команды из корня репозитория с указанными выше настройками окружения PTX. В Windows используйте оболочку разработчика x64 MSVC.
+`ruda-torch` регистрирует мультибэкенд-устройство PyTorch `ruda:0` (и Multi-GPU `ruda:0..N`) для NVIDIA Direct-PTX, AMD ROCm, Apple Metal, WebGPU, CPU и Huawei Ascend CANN — с двунаправленным Zero-Copy **DLPack** и перенаправлением `.cuda()` через `ruda_torch.transfer_to_ruda()`. Для сборки из исходного кода (CPython `3.10–3.13`) установите PyTorch и setuptools, подготовьте компилятор C++20 и выполните команды ниже из корня репозитория (в Windows — в оболочке x64 MSVC):
 
 ```sh
 cargo build --locked -p ruda-torch-native
@@ -97,13 +97,13 @@ print((x + x).cpu())
 | Уровень | Компоненты |
 | --- | --- |
 | Общие контракты | `ruda-core` |
-| Компиляция и ядра | `ruda-compiler`, `ruda-kernel`, компоненты макросов |
-| Среда выполнения и драйверные бэкенды | `ruda`, `ruda-driver-cuda/cpu/wgpu/hip` |
-| Предметные библиотеки | ruBLAS, ruDNN, ruPRIM, ruFFT, ruRAND, ruSPARSE |
-| Коллективные коммуникации | ruCCL, `ruda-communication` |
+| Компиляция и ядра | `ruda-compiler` (Direct-PTX, NVRTC, SPIR-V, MLIR, Ascend CCE), `ruda-kernel`, `ruda-triton` |
+| Среда выполнения и драйверные бэкенды | `ruda`, `ruda-driver-cuda/hip/metal/wgpu/cpu/cann` |
+| Предметные и научные библиотеки | ruBLAS, ruDNN, ruPRIM, ruFFT, ruRAND, ruSPARSE, ruTENSOR, ruSOLVER, ruINTEGRATE |
+| Коллективные коммуникации | ruCCL (IPC/NVLink P2P, ibverbs RDMA, HCCL), `ruda-communication` |
 | Тензоры и фреймворки | `ruda-tensor*`, `ruda-autodiff`, `ruda-fusion` |
-| Интеграция с PyTorch | `ruda-torch-native` (Rust), `ruda_torch` (Python) |
-| Модели и данные | `ruda-model`, `ruda-nn`, `ruda-optim`, `ruda-store`, `ruda-dataset` |
+| Интеграция с PyTorch | `ruda-torch-native`, `ruda-torch-ascend`, `ruda_torch` (Python `cp310–cp313`, `ruda:0..N`) |
+| Модели и данные | `ruLLM`, `ruda-train`, `ruda-model`, `ruda-nn`, `ruda-optim`, `ruda-onnx`, `ruda-store`, `ruda-dataset` |
 
 ## Нативный GPU-инференс
 

@@ -19,19 +19,15 @@
 
 ## 2. Подготовьте среду NVIDIA.
 
-Вам понадобится Rust/Cargo, набор инструментов компоновщика для вашей платформы, драйвер NVIDIA GPU и набор инструментов CUDA. Серверная часть CUDA включает NVRTC и зависимости сборки инструментария; включение прямого PTX не удаляет их.
+Для пути Direct-PTX (`RUDA_CUDA_COMPILER=ptx`) требуются только Rust/Cargo, компоновщик вашей платформы и драйвер NVIDIA GPU (**установка CUDA Toolkit и `nvcc` не требуется**). CUDA Toolkit (NVRTC) нужен только при явном выборе `RUDA_CUDA_COMPILER=nvrtc`.
 
-Проверьте свою среду из корневого источника:
+Проверьте окружение:
 
 ```powershell
 rustc --version --verbose
 cargo --version
 nvidia-smi
-nvcc --version
-cargo metadata --no-deps --format-version 1 --offline --locked
 ```
-
-Эти команды не компилируют Ruda. `--offline` требует, чтобы зависимости, необходимые для разрешения, кэшировались локально.
 
 Установите `CUDA_PATH`, чтобы выбрать корень CUDA Toolkit. В Windows укажите каталог установленной версии, а не родительский каталог, содержащий несколько версий. См. [интерфейс пути установки CUDA](../../ruda-driver/cuda/src/lib.rs).
 

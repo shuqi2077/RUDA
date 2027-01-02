@@ -4,7 +4,7 @@
 
 ## Auswahl des Mathematik-Backends
 
-Diese APIs gehören zum aktuellen `main`-Quellcode, nicht zu den älteren `v0.1.96`-Wheels. Standard ist native RUDA-Mathematik. `RUDA_TORCH_MATH_BACKEND=ruda` oder `nvidia` setzt vor dem Import den Anfangswert. `get_math_backend()` liest die Auswahl des aktuellen Kontexts. `set_math_backend(name)` setzt sie und liefert den vorherigen Namen. Der Kontextmanager `math_backend(name)` stellt die Auswahl auch bei Ausnahmen wieder her.
+Diese APIs sind ab `ruda-torch` `v0.4.0+` sowie im aktuellen `main`-Quellcode enthalten. Standard ist native RUDA-Mathematik. `RUDA_TORCH_MATH_BACKEND=ruda` oder `nvidia` setzt vor dem Import den Anfangswert. `get_math_backend()` liest die Auswahl des aktuellen Kontexts. `set_math_backend(name)` setzt sie und liefert den vorherigen Namen. Der Kontextmanager `math_backend(name)` stellt die Auswahl auch bei Ausnahmen wieder her.
 
 Explizite NVIDIA-Pfade verwenden cuBLAS/cuBLASLt, cuSOLVER oder cuFFT auf RUDA-Allokationen und dessen Gerätedienst. Sie wandeln Tensoren nicht in `torch.cuda` um und leiten nicht jeden Operator um. Fehlende Bibliotheken und nicht unterstützte explizite NVIDIA-Pfade führen zu Fehlern.
 

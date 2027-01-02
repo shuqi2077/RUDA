@@ -21,6 +21,23 @@ document.addEventListener("keydown", event => {
     (document.querySelector("#search-q") || document.querySelector("#header-q")).focus();
   }
 });
+document.querySelectorAll("[data-tab-group]").forEach(group => {
+  const buttons = group.querySelectorAll("[data-tab-target]");
+  const panels = group.querySelectorAll("[data-tab-panel]");
+  buttons.forEach(btn => {
+    btn.addEventListener("click", () => {
+      const target = btn.getAttribute("data-tab-target");
+      buttons.forEach(b => {
+        const active = b === btn;
+        b.classList.toggle("is-active", active);
+        b.setAttribute("aria-selected", String(active));
+      });
+      panels.forEach(panel => {
+        panel.hidden = panel.getAttribute("data-tab-panel") !== target;
+      });
+    });
+  });
+});
 document.querySelectorAll(".codehilite, .terminal").forEach(block => {
   const code = block.querySelector("pre");
   if (!code) return;
@@ -30,12 +47,13 @@ document.querySelectorAll(".codehilite, .terminal").forEach(block => {
   button.textContent = config.copy;
   button.setAttribute("aria-label", config.copy);
   button.addEventListener("click", async () => {
+    const activeCode = block.querySelector("pre:not([hidden])") || code;
     try {
-      await navigator.clipboard.writeText(code.textContent);
+      await navigator.clipboard.writeText(activeCode.textContent);
       button.textContent = config.copied;
     } catch {
       const range = document.createRange();
-      range.selectNodeContents(code);
+      range.selectNodeContents(activeCode);
       const selection = window.getSelection();
       selection.removeAllRanges();
       selection.addRange(range);

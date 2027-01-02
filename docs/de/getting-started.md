@@ -19,19 +19,15 @@ Verwenden Sie Ruda aus dem Quellarbeitsbereich.
 
 ## 2. Bereiten Sie eine NVIDIA-Umgebung vor
 
-Sie benötigen Rust/Cargo, eine Linker-Toolchain für Ihre Plattform, einen NVIDIA GPU-Treiber und das CUDA Toolkit. Das CUDA-Backend umfasst NVRTC- und Toolkit-Build-Abhängigkeiten; Durch die Aktivierung des direkten PTX werden sie nicht entfernt.
+Für den Direct-PTX-Pfad (`RUDA_CUDA_COMPILER=ptx`) benötigen Sie lediglich Rust/Cargo, eine Linker-Toolchain für Ihre Plattform und einen NVIDIA-GPU-Treiber (**kein CUDA Toolkit und kein `nvcc` erforderlich**). Das CUDA Toolkit (NVRTC) wird nur benötigt, wenn Sie ausdrücklich `RUDA_CUDA_COMPILER=nvrtc` wählen.
 
-Überprüfen Sie Ihre Umgebung vom Quellstammverzeichnis aus:
+Überprüfen Sie Ihre Umgebung:
 
 ```powershell
 rustc --version --verbose
 cargo --version
 nvidia-smi
-nvcc --version
-cargo metadata --no-deps --format-version 1 --offline --locked
 ```
-
-Diese Befehle kompilieren Ruda nicht. `--offline` erfordert, dass die für die Auflösung erforderlichen Abhängigkeiten lokal zwischengespeichert werden.
 
 Legen Sie `CUDA_PATH` fest, um das CUDA Toolkit-Stammverzeichnis auszuwählen. Verweisen Sie unter Windows auf ein installiertes Versionsverzeichnis und nicht auf das übergeordnete Verzeichnis, das mehrere Versionen enthält. Siehe die [CUDA-Installationspfadschnittstelle](../../ruda-driver/cuda/src/lib.rs).
 

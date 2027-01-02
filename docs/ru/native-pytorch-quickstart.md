@@ -2,7 +2,7 @@
 
 [Документация](README.md) · [API](native-pytorch-api.md) · [English](../en/native-pytorch-quickstart.md)
 
-`ruda-torch` выполняет операции PyTorch на одной NVIDIA GPU. Импортируйте `ruda_torch` до создания RUDA-тензоров. `ruda:0` и `torch.cuda` — разные бэкенды; их тензоры не взаимозаменяемы.
+`ruda-torch` регистрирует RUDA как нативный мультибэкенд PyTorch `ruda:0` (и Multi-GPU `ruda:0..N` через `PrivateUse1`) с поддержкой NVIDIA Direct-PTX (без `nvcc`), AMD ROCm, Apple Metal, WebGPU, CPU и Huawei Ascend CANN, двунаправленным Zero-Copy **DLPack** (`torch.from_dlpack` / `ruda_torch.from_dlpack`) и перенаправлением `.cuda()` одной строкой `ruda_torch.transfer_to_ruda()`.
 
 ## 1. Сборка и установка
 
@@ -31,7 +31,7 @@ export RUDA_PTX_VERSION=8.0
 
 Выберите [версию PTX](ptx.md), поддерживаемую GPU и драйвером. `RUDA_CUDA_COMPILER=nvrtc` выбирает CUDA C++/NVRTC. Загрузчик сначала ищет библиотеку внутри пакета, затем debug-библиотеку репозитория. Для release-сборки или другого пути задайте `RUDA_TORCH_LIBRARY` перед импортом. Rust-библиотека и C++-расширение должны использовать ABI 10.
 
-[Wheels v0.1.96](../../ruda-torch/README.md#release-wheels) не требуют локальной сборки Rust/C++: CPython 3.13, Linux x86_64 с PyTorch `2.10.0+cu126` (сборка на Ubuntu 24.04) либо Windows x86_64 с `2.13.0+cu130`. Нативная библиотека включена; отдельный путь `RUDA_TORCH_LIBRARY` не нужен. Для отдельных Linux/Colab bundles сохраняются их [инструкции установки](../../ruda-torch/README.md#linuxcolab-precompiled-bundle).
+[Wheels v0.4.0](../../ruda-torch/README.md#release-wheels) (или блокнот Google Colab) не требуют локальной сборки Rust/C++ (сборка из исходников поддерживает CPython `3.10–3.13`). Готовые релизные пакеты собраны для CPython 3.13, Linux x86_64 с PyTorch `2.10.0+cu126` (Ubuntu 24.04) и Windows x86_64 с `2.13.0+cu130`; нативная библиотека уже включена. Для отдельных Linux/Colab bundles см. [инструкции установки](../../ruda-torch/README.md#linuxcolab-precompiled-bundle).
 
 ## 2. Передача данных и чтение результата
 

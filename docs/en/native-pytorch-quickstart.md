@@ -1,62 +1,103 @@
 # Native PyTorch quickstart
 
-[Documentation](README.md) · [Native API](native-pytorch-api.md) · [中文](../zh/native-pytorch-quickstart.md)
+[Documentation](README.md) · [Native API](native-pytorch-api.md) · [Package guide](../../ruda-torch/README.md) · [中文](../zh/native-pytorch-quickstart.md)
 
-`ruda-torch` runs PyTorch operations on one NVIDIA GPU through the `ruda:0` device. Import `ruda_torch` before allocating RUDA tensors. This is a separate backend from `torch.cuda`; CUDA tensors are not interchangeable with RUDA tensors.
+`ruda-torch` registers RUDA as a native multi-backend PyTorch runtime (`ruda:0` and multi-device `ruda:0..N` via `PrivateUse1`), supporting **NVIDIA Direct-PTX (zero `nvcc`), AMD ROCm, Apple Metal, WebGPU/Vulkan/DX12, Host CPU, Huawei Ascend CANN, and custom C-ABI plugins**, together with bidirectional **zero-copy DLPack** interop and **1-line `.cuda()` redirection** for unmodified Hugging Face models.
 
-## 1. Build and install
+## 1. Install `ruda-torch`
 
-To skip local Rust/C++ compilation, use the [v0.4.0 release wheels](../../ruda-torch/README.md#release-wheels): CPython 3.13, Linux x86_64 with PyTorch `2.10.0+cu126` (Ubuntu 24.04 build), or Windows x86_64 with `2.13.0+cu130`. Install the matching wheel/PyTorch pair, then set the compiler environment below. Otherwise, build from source:
+### Option A: Prebuilt v0.4.0 wheels or Google Colab (No Rust/C++ build)
 
-Prepare the [NVIDIA build environment](getting-started.md), Python with PyTorch and setuptools, and a C++20 compiler. On Windows, run in an x64 MSVC developer shell. From the repository root:
+Try `ruda-torch` immediately in your browser with the [Google Colab quickstart notebook](https://colab.research.google.com/github/shuqi2077/RUDA/blob/main/examples/notebooks/ruda_colab_quickstart.ipynb), or install the prebuilt [v0.4.0 release wheels](../../ruda-torch/README.md#release-wheels) (bundling the Python package, C++ extension, and release-optimized Rust runtime at **ABI 10**):
+
+```sh
+# Linux x86_64 (Ubuntu 24.04 release wheel: CPython 3.13 + PyTorch 2.10.0+cu126)
+export RUDA_CUDA_COMPILER=ptx RUDA_PTX_VERSION=8.0
+python -m pip install 'torch==2.10.0+cu126' --index-url https://download.pytorch.org/whl/cu126
+python -m pip install https://github.com/shuqi2077/RUDA/releases/download/v0.4.0/ruda_torch-0.4.0-cp313-cp313-linux_x86_64.whl --no-deps
+```
+
+```powershell
+# Windows x86_64 (release wheel: CPython 3.13 + PyTorch 2.13.0+cu130)
+$env:RUDA_CUDA_COMPILER = 'ptx'; $env:RUDA_PTX_VERSION = '8.0'
+python -m pip install 'torch==2.13.0+cu130' --index-url https://download.pytorch.org/whl/cu130
+python -m pip install https://github.com/shuqi2077/RUDA/releases/download/v0.4.0/ruda_torch-0.4.0-cp313-cp313-win_amd64.whl --no-deps
+```
+
+### Option B: Build from source for Python 3.10–3.13 & any PyTorch build
+
+`ruda-torch` supports CPython `3.10`, `3.11`, `3.12`, and `3.13`. With Rust/Cargo, Python + PyTorch + setuptools, and a C++20 compiler (use an x64 MSVC developer shell on Windows):
 
 ```sh
 git clone https://github.com/shuqi2077/RUDA.git
 cd RUDA
-cargo build --locked -p ruda-torch-native
+cargo build --release --locked -p ruda-torch-native
+export RUDA_TORCH_LIBRARY="$PWD/target/release/libruda_torch_native.so"  # Windows: target\release\ruda_torch_native.dll
 python -m pip install --no-build-isolation --no-deps -e ./ruda-torch/python
 ```
 
-Before running Python, select the compiler. For direct PTX in PowerShell:
-
-```powershell
-$env:RUDA_CUDA_COMPILER = 'ptx'
-$env:RUDA_PTX_VERSION = '8.0'
-```
-
-Or in Bash:
+Select your execution backend and PTX target before importing `ruda_torch`:
 
 ```sh
-export RUDA_CUDA_COMPILER=ptx
-export RUDA_PTX_VERSION=8.0
+export RUDA_TORCH_BACKEND=auto      # auto | cuda | rocm | metal | wgpu | cpu | ascend | <plugin>
+export RUDA_CUDA_COMPILER=ptx       # zero-nvcc Direct PTX (or 'nvrtc' when CUDA Toolkit is installed)
+export RUDA_PTX_VERSION=8.0         # match your NVIDIA driver's supported PTX version
 ```
 
-Choose a [PTX version](ptx.md) supported by your GPU and driver. `RUDA_CUDA_COMPILER=nvrtc` selects the CUDA C++/NVRTC path instead.
+See the [package installation guide](../../ruda-torch/README.md#build-and-install) and [Colab precompiled bundles](../../ruda-torch/README.md#linuxcolab-precompiled-bundle) for SHA-256 verification and external plugin registration (`ruda_torch_plugin.h`).
 
-The loader searches for a packaged native library, then the repository's debug library. Set `RUDA_TORCH_LIBRARY` before import when using a separately built release library or a different path; wheels already include their library. The Rust library and C++ extension must both use ABI 10. For Linux/Windows wheels and the separate Linux/Colab bundles, follow the [package installation guide](../../ruda-torch/README.md#build-and-install); use its specified Python, PyTorch, and platform versions.
+---
 
-## 2. Transfer data and read a result
+## 2. Run tensors on `ruda:0` and share zero-copy DLPack memory
+
+Allocate or move tensors directly onto `ruda:0`, and exchange buffers with `torch.cuda`, CuPy, JAX, or Triton with **zero bytes copied** via DLPack (`v0.8` & `v1.0+`):
 
 ```python
 import torch
 import ruda_torch
 
-device = torch.device("ruda:0")
-host = torch.arange(4, dtype=torch.float32)
-x = host.to(device)
-y = x + x
+x = torch.randn(1024, 1024, device="ruda:0", dtype=torch.float16)
+w = torch.randn(1024, 1024, device="ruda:0", dtype=torch.float16)
+y = torch.mm(x, w)
 ruda_torch.synchronize()
-result = y.cpu()
-torch.testing.assert_close(result, host + host)
-print(result)
-print(ruda_torch.execution_stats())
+
+# Zero-copy DLPack export & import (shares identical device pointer!)
+ext = torch.from_dlpack(y)
+assert ext.data_ptr() == y.data_ptr()
+
+back = ruda_torch.from_dlpack(ext)
+assert back.data_ptr() == ext.data_ptr()
+print("Active backend:", ruda_torch.active_backend(), "Stats:", ruda_torch.execution_stats())
 ```
 
-The result is `[0., 2., 4., 6.]`. `.to(device)` uploads the input; `.cpu()` reads the output back. `synchronize()` waits for device completion. `execution_stats()` returns cumulative operation/transfer counters, not elapsed time. `is_available()` reports integration initialization, not support for every operator or GPU instruction.
+---
 
-## 3. Run one FP32 training step
+## 3. Redirect unmodified `.cuda()` Hugging Face models & fuse MoE/GQA
 
-Initialize the model and data on the host, then move both explicitly to RUDA. This small example uses first-order autograd and RUDA AdamW:
+Third-party scripts and `trust_remote_code` models that hardcode `.cuda()`, `device="cuda"`, or `torch.autocast("cuda")` can run on RUDA without editing model source code:
+
+```python
+import torch
+import ruda_torch
+
+# Redirect .cuda(), device="cuda", and torch.cuda.* calls to ruda:0..N
+ruda_torch.transfer_to_ruda()  # or scope temporarily via `with ruda_torch.cuda_compat():`
+
+# Optional: pack MoE ModuleList experts into zero-sync grouped_gemm banks,
+# fuse RMSNorm / SwiGLU / RoPE, and enable chunked KV-cache decoding:
+# ruda_torch.optimize_transformers_inference(model)
+
+a = torch.randn(512, 512, dtype=torch.float16).cuda()  # allocated on ruda:0
+b = torch.randn(512, 512, dtype=torch.float16).cuda()
+out = (a @ b).cpu()
+ruda_torch.restore_cuda()
+```
+
+Pass `enable_triton=True` to `transfer_to_ruda(enable_triton=True)` when routing `@triton.jit` kernels through `ruda_triton`.
+
+---
+
+## 4. Run a training step with autograd and native `AdamW`
 
 ```python
 import torch
@@ -81,23 +122,25 @@ ruda_torch.synchronize()
 print("loss:", loss.detach().cpu().item())
 ```
 
-Clear gradients before the next accumulation window. Low-precision storage, FP32 optimizer masters, loss scaling, clipping, and optimizer state have their own contracts in the [native API reference](native-pytorch-api.md). Use that guide before changing this example to FP16/BF16 or restoring an optimizer checkpoint.
+For mixed-precision FP16/BF16 storage, FP32 master weights, gradient clipping, and checkpoint serialization, consult the [Native PyTorch API reference](native-pytorch-api.md).
 
-## 4. Compile a model or fine-tune local weights
+---
 
-- [Model compiler](model-compiler.md): wrap a module or callable with `ruda_torch.compile`, select native coverage policy, and release caches after outstanding backward work completes.
-- [Static subgraphs](static-pytorch-graphs.md): build explicit fixed-address `GraphOp` plans and manage replay outputs.
-- [LoRA/NF4 fine-tuning](finetuning.md): prepare local weights, select exact targets, accumulate token-weighted gradients, and save/restore restart state.
-- [Architecture components](architecture-training.md): attention variants, compressed KV caches, mHC, and Python Muon.
+## 5. Compile graphs, quantize models, and scale across GPUs
 
-## 5. Diagnose installation and execution errors
+- [Model compiler (`ruda_torch.compile`)](model-compiler.md): AOT forward/backward compilation, native partition policies, and cache lifecycle.
+- [Static subgraphs (`StaticGraph`)](static-pytorch-graphs.md): 4096-node `CudaGraph`-backed fixed-address execution with workspace reuse and Two-Shot TP AllReduce.
+- [LoRA and NF4 fine-tuning](finetuning.md): streamed weights, packed INT2–INT8 / FP4 / FP8 / GPTQ / GGUF quantization, and resumable training checkpoints.
+- [Parallel training and data](parallel-and-data.md): multi-GPU `ruda:0..N` TP/FSDP/ZeRO, IPC/NVLink P2P, and `ibverbs` RDMA collectives.
 
-| Symptom | What to check |
+---
+
+## 6. Troubleshooting
+
+| Symptom | Resolution |
 | --- | --- |
-| Native library cannot load | Check the selected `RUDA_TORCH_LIBRARY` path and dependency libraries. On Windows, `RUDA_TORCH_DLL_DIR` accepts semicolon-separated dependency directories. |
-| ABI mismatch or missing optional API | Rebuild the Rust library and C++ extension from the same checkout; base ABI 10 alone does not supply every optional feature. |
-| Another PrivateUse1 backend is registered | Use a Python process in which another backend has not already claimed PrivateUse1. |
-| An operator is unsupported | Check the [native API](native-pytorch-api.md) and the operator's shape/dtype/device requirements. The eager backend does not install a generic CPU fallback. |
-| Compiled model rejects an operation | Check [compiler options and coverage](model-compiler.md). `native='auto'` retains original-device dispatch for eligible fallback cases, not CPU execution. |
-
-Device errors propagate; importing the backend or observing a launch counter does not by itself establish a correct result. For compiler and cache diagnostics, see [Debugging](debugging.md).
+| Native library cannot load | Verify `RUDA_TORCH_LIBRARY` points to the matching `release` library (wheels bundle their own). On Windows, add extra DLL directories via `RUDA_TORCH_DLL_DIR`. |
+| ABI mismatch | Rebuild `ruda-torch-native` and the Python C++ extension from the same commit (**ABI 10**). |
+| `PrivateUse1` already registered | Import `ruda_torch` in a process where another `PrivateUse1` extension has not already claimed the slot. |
+| Unsupported operator or dtype | Check [Native PyTorch API](native-pytorch-api.md); eager `ruda:0` raises explicit errors rather than silently copying tensors to CPU. |
+| PTX version error from driver | Lower `RUDA_PTX_VERSION` (see [PTX backend reference](ptx.md)) or update your NVIDIA GPU driver. |
