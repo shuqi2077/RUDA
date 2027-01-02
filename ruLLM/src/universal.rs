@@ -1905,9 +1905,9 @@ impl<B: Backend> UniversalCausalPipeline<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ruda_tensor_host::NdArray;
+    use ruda_tensor_host::Host;
 
-    type HostBackend = NdArray<f32>;
+    type HostBackend = Host<f32>;
 
     fn write_safetensors(path: &Path, tensors: &[(&str, &[usize], &[f32])]) {
         let mut header_map = serde_json::Map::new();

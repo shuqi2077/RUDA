@@ -27,7 +27,7 @@ pub(crate) struct Pipeline {
     pub io: Option<KernelIo>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct MslCacheEntry {
     entrypoint: String,
     source: String,
