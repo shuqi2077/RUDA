@@ -56,10 +56,13 @@ mod selected {
     }
 
     pub(crate) fn enumerate_ordinals() -> Vec<usize> {
-        let discovered: Vec<usize> = ruda_driver_cuda::CudaDevice::enumerate()
-            .into_iter()
-            .map(|d| d.index)
-            .collect();
+        let discovered: Vec<usize> = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ruda_driver_cuda::CudaDevice::enumerate()
+                .into_iter()
+                .map(|d| d.index)
+                .collect()
+        }))
+        .unwrap_or_default();
         if discovered.is_empty() { vec![0] } else { discovered }
     }
 
@@ -100,10 +103,13 @@ mod selected {
     }
 
     pub(crate) fn enumerate_ordinals() -> Vec<usize> {
-        let discovered: Vec<usize> = ruda_driver_hip::AmdDevice::enumerate()
-            .into_iter()
-            .map(|d| d.index)
-            .collect();
+        let discovered: Vec<usize> = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ruda_driver_hip::AmdDevice::enumerate()
+                .into_iter()
+                .map(|d| d.index)
+                .collect()
+        }))
+        .unwrap_or_default();
         if discovered.is_empty() { vec![0] } else { discovered }
     }
 
@@ -205,7 +211,10 @@ mod selected {
     }
 
     pub(crate) fn enumerate_ordinals() -> Vec<usize> {
-        let count = ruda_driver_wgpu::WgpuDevice::enumerate().len();
+        let count = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ruda_driver_wgpu::WgpuDevice::enumerate().len()
+        }))
+        .unwrap_or(0);
         if count == 0 { vec![0] } else { (0..count).collect() }
     }
 
