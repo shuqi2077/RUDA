@@ -80,7 +80,7 @@ impl MetalContext {
         validate_units(&self.properties, id)?;
         let mut recording = CompilationRecording::new(id);
         let cached = self.artifacts.get(id)
-            .or_else(|| self.legacy.as_mut().and_then(|cache| cache.get(&id.stable_hash()).cloned()));
+            .or_else(|| self.legacy.as_mut().and_then(|cache| cache.get(&id.stable_hash()).map(|entry| (*entry).clone())));
         if let Some(entry) = cached {
             let pipeline = self.create_pipeline(&entry)?;
             self.pipelines.insert(id.clone(), pipeline.clone());
