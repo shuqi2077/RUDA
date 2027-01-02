@@ -249,6 +249,53 @@ def resolve_native_library(package_dir: Path, workspace_root: Path) -> Path:
     )
 
 
+def load_native_cdll(library_path: Path) -> ctypes.CDLL:
+    """Load a RUDA backend ``cdylib``, preloading ROCm runtime libs or falling back to ``RTLD_LAZY`` when absent."""
+    req = os.environ.get("RUDA_TORCH_BACKEND", "").strip().lower()
+    is_rocm_candidate = req in ("rocm", "hip") or any(
+        tag in library_path.name.lower() for tag in ("_rocm", "_hip")
+    )
+    if is_rocm_candidate and sys.platform != "win32":
+        rocm_roots = [
+            os.environ.get("ROCM_PATH", "").strip(),
+            os.environ.get("HIP_PATH", "").strip(),
+            "/opt/rocm",
+        ]
+        hip_loaded = False
+        for soname in ("libamdhip64.so", "libamdhip64.so.6", "libamdhip64.so.7"):
+            candidates = [soname] + [
+                str(Path(root) / "lib" / soname) for root in rocm_roots if root
+            ]
+            for cand in candidates:
+                try:
+                    ctypes.CDLL(cand, mode=ctypes.RTLD_GLOBAL)
+                    hip_loaded = True
+                    break
+                except OSError:
+                    continue
+            if hip_loaded:
+                break
+        if hip_loaded:
+            for rtc in ("libhiprtc.so", "libhiprtc.so.6", "libhiprtc.so.7"):
+                for cand in [rtc] + [str(Path(root) / "lib" / rtc) for root in rocm_roots if root]:
+                    try:
+                        ctypes.CDLL(cand, mode=ctypes.RTLD_GLOBAL)
+                        break
+                    except OSError:
+                        continue
+            os.environ["RUDA_TORCH_ROCM_RUNTIME_LOADED"] = "1"
+        else:
+            os.environ.pop("RUDA_TORCH_ROCM_RUNTIME_LOADED", None)
+
+    try:
+        return ctypes.CDLL(str(library_path))
+    except OSError as exc:
+        lazy_flag = getattr(os, "RTLD_LAZY", None)
+        if lazy_flag is not None and "hip" in str(exc).lower():
+            return ctypes.CDLL(str(library_path), mode=lazy_flag)
+        raise
+
+
 def inspect_loaded_backend(native_lib: ctypes.CDLL, library_path: Path) -> BackendPluginInfo:
     """Query ABI and backend metadata from a loaded native ``cdylib``."""
     native_lib.ruda_torch_abi_version.restype = ctypes.c_uint32

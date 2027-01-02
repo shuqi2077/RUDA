@@ -103,6 +103,13 @@ mod selected {
     }
 
     pub(crate) fn enumerate_ordinals() -> Vec<usize> {
+        let runtime_loaded = std::env::var("RUDA_TORCH_ROCM_RUNTIME_LOADED")
+            .ok()
+            .as_deref()
+            == Some("1");
+        if !runtime_loaded && !std::path::Path::new("/dev/kfd").exists() {
+            return vec![0];
+        }
         let discovered: Vec<usize> = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             ruda_driver_hip::AmdDevice::enumerate()
                 .into_iter()

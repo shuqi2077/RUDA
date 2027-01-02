@@ -15,6 +15,7 @@ from ._backends import (
     DLPACK_DEVICE_NAMES,
     discover_backend_libraries as _discover_backend_libraries,
     inspect_loaded_backend as _inspect_loaded_backend,
+    load_native_cdll as _load_native_cdll,
     plugin_header_path,
     register_backend_plugin,
     resolve_native_library as _resolve_native_library,
@@ -28,7 +29,7 @@ if sys.platform == "win32":
     for directory in os.environ.get("RUDA_TORCH_DLL_DIR", "").split(os.pathsep):
         if directory:
             _dll_directories.append(os.add_dll_directory(directory))
-_native = ctypes.CDLL(str(_library))
+_native = _load_native_cdll(_library)
 
 from . import _C
 from .math_backend import get_math_backend, set_math_backend, math_backend
@@ -956,6 +957,7 @@ from .deepseek_mtp import (DeepseekMtpForCausalLM,DeepseekMtpPredictor,DeepseekM
                           load_deepseek_mtp,parallelize_deepseek_mtp)
 from .cuda_compat import (
     cuda_compat,
+    enable_unsloth_compat,
     is_cuda_compat_enabled,
     remap_cuda_device,
     restore_cuda,
